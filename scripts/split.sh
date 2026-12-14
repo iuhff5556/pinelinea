@@ -21,7 +21,7 @@ if (( SIZE > LIMIT )); then
   while (( off < total )); do
     chunk=$(( total - off < LIMIT ? total - off : LIMIT ))
     printf -v pname "%s/part_%03d" "$PARTS" "$i"
-    dd if="$VIDEO" of="$pname" bs=8M iflag=skip_bytes,count_bytes skip=$off count=$chunk status=none
+    dd if="$VIDEO" of="$pname" bs=32M iflag=skip_bytes,count_bytes skip=$off count=$chunk status=none
     fallocate --punch-hole --keep-size --offset 0 --length $((off + chunk)) "$VIDEO" 2>/dev/null || true
     off=$((off + chunk)); i=$((i+1))
   done
