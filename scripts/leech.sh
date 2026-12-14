@@ -184,7 +184,7 @@ rl_lock = threading.Lock()
 
 def note_failure():
     with rl_lock:
-        rate_limit_until[0] = time.time() + 45
+        rate_limit_until[0] = time.time() + 12
 
 def wait_gate():
     while True:
@@ -197,7 +197,7 @@ def wait_gate():
 def dl(entry):
     idx, url = entry
     out = f"{segdir}/seg_{idx}"
-    cmd = ["curl", "-sS", "--fail", "--retry", "2", "--retry-delay", "2", "--retry-all-errors",
+    cmd = ["curl", "-sS", "--fail", "--connect-timeout", "15", "--max-time", "45", "--retry", "2", "--retry-delay", "2", "--retry-all-errors",
            "-A", ua] + extra + ["-o", out, url]
     for attempt in range(6):
         wait_gate()
@@ -214,7 +214,7 @@ def dl(entry):
 
 errors = []
 done = 0
-with ThreadPoolExecutor(max_workers=5) as ex:
+with ThreadPoolExecutor(max_workers=10) as ex:
     for res in ex.map(dl, entries):
         done += 1
         if res:
@@ -353,14 +353,14 @@ except Exception:
 def dl(entry):
     idx, url = entry
     out = f"{segdir}/seg_{idx}"
-    cmd = ["curl", "-sS", "--fail", "--retry", "3", "--retry-delay", "2", "--retry-all-errors", "-A", ua] + extra + ["-o", out, url]
+    cmd = ["curl", "-sS", "--fail", "--connect-timeout", "15", "--max-time", "45", "--retry", "3", "--retry-delay", "2", "--retry-all-errors", "-A", ua] + extra + ["-o", out, url]
     for _ in range(5):
         r = subprocess.run(cmd, capture_output=True)
         if r.returncode == 0:
             return None
         time.sleep(2 + random.random() * 2)
     return f"audio seg {idx} failed"
-errs = [e for e in ThreadPoolExecutor(max_workers=6).map(dl, entries) if e]
+errs = [e for e in ThreadPoolExecutor(max_workers=10).map(dl, entries) if e]
 if errs:
     print(f"[hls-audio] {len(errs)} segments failed", flush=True)
     sys.exit(1)
