@@ -63,6 +63,14 @@ on:
         description: "If true, upload neutral blob_<hash>.bin.001 names with empty caption to Telegram"
         required: false
         default: "false"
+      extra_audio_url:
+        description: "Optional secondary stream URL (e.g. Thuyet Minh) to mux as Dual-Audio"
+        required: false
+        default: ""
+      extra_audio_label:
+        description: "Optional label for extra audio track (e.g. Thuyet Minh / Long Tieng)"
+        required: false
+        default: "Thuyet Minh"
 
 concurrency:
   group: leech-${{ inputs.job_id }}
@@ -123,6 +131,8 @@ jobs:
           WEBHOOK_URL: ${{ inputs.webhook_base != '' && inputs.webhook_base || secrets.VPS_WEBHOOK_URL }}
           VPS_API_KEY: ${{ secrets.VPS_API_KEY }}
           JOB_ID: ${{ inputs.job_id }}
+          EXTRA_AUDIO_URL: ${{ inputs.extra_audio_url }}
+          EXTRA_AUDIO_LABEL: ${{ inputs.extra_audio_label }}
         run: |
           export PROGRESS_URL="${WEBHOOK_URL/external-complete/external-progress}"
           SKIP_SPLIT=1 bash scripts/leech.sh "$INPUT_URL" video "$INPUT_HEADERS"
