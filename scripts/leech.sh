@@ -631,6 +631,7 @@ PYA
     echo "[leech] master playlist, variant: $VURL"
     [[ -n "$AURL" ]] && echo "[leech] separate audio track ($ALANG): $AURL"
     curl "${curl_flags[@]}" -o "$WORK/playlist.m3u8" "$VURL"
+    URL="$VURL"
   fi
   # build ordered segment list: EXT-X-MAP init first, then media segs
   python3 - "$WORK/playlist.m3u8" "$URL" "$WORK/seglist.txt" <<'PYS'
