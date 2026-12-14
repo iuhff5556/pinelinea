@@ -24,8 +24,8 @@ from pyrogram.session import Session
 # Parallel upload of one file: CONNECTIONS media sessions x INFLIGHT requests each, 512 KB parts
 # (pyrofork's save_file uses a single connection with 4 requests, ~2.5-3 MB/s per file from GitHub runners).
 PART = 512 * 1024
-CONNECTIONS = int(os.environ.get("UPLOAD_CONNECTIONS", "2"))
-INFLIGHT = int(os.environ.get("UPLOAD_INFLIGHT", "4"))
+CONNECTIONS = int(os.environ.get("UPLOAD_CONNECTIONS", "4"))
+INFLIGHT = int(os.environ.get("UPLOAD_INFLIGHT", "8"))
 PART_RETRIES = 6
 
 
@@ -254,14 +254,15 @@ async def main() -> int:
                 await asyncio.sleep(5)
         raise last_err or RuntimeError("upload failed on all bots")
 
-    # connect clients; drop bots that fail authorization instead of dying
-    live = []
-    for c in clients:
+    # connect clients in parallel; drop bots that fail authorization instead of dying
+    async def _start_one(c):
         try:
             await c.start()
-            live.append(c)
+            return c
         except Exception as e:
             print(f"[upload] a bot failed to authorize: {str(e)[:100]} — skipping it", flush=True)
+            return None
+    live = [c for c in await asyncio.gather(*(_start_one(c) for c in clients)) if c is not None]
     clients[:] = live
     if not clients:
         print("[upload] FATAL: no bot could authorize", flush=True)
