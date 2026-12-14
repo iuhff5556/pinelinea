@@ -232,6 +232,7 @@ jobs:
         env:
           WEBHOOK_URL: ${{ inputs.webhook_base != '' && inputs.webhook_base || secrets.VPS_WEBHOOK_URL }}
           VPS_API_KEY: ${{ secrets.VPS_API_KEY }}
+          TG_CHANNEL_ID: ${{ inputs.channel_id != '' && inputs.channel_id || secrets.TG_CHANNEL_ID }}
           JOB_STATUS: ${{ job.status }}
         run: |
           if [ -z "$WEBHOOK_URL" ]; then
@@ -269,6 +270,7 @@ jobs:
               "season": """${{ inputs.season }}""",
               "episode": """${{ inputs.episode }}""",
               "job_id": """${{ inputs.job_id }}""",
+              "channel_id": os.environ.get("TG_CHANNEL_ID", ""),
               "meta": meta,
               "parts": parts,
           }
