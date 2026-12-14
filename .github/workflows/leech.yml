@@ -1,0 +1,275 @@
+name: leech
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Direct video URL or m3u8"
+        required: true
+      title:
+        description: "Movie/episode title"
+        required: true
+      year:
+        description: "Release year"
+        required: false
+        default: ""
+      quality:
+        description: "Quality label e.g. 1080p"
+        required: false
+        default: ""
+      imdb_id:
+        required: false
+        default: ""
+      tmdb_id:
+        required: false
+        default: ""
+      media_type:
+        required: false
+        default: "movie"
+      season:
+        required: false
+        default: ""
+      episode:
+        required: false
+        default: ""
+      episode_title:
+        required: false
+        default: ""
+      headers_json:
+        description: "Optional JSON object of HTTP headers for download"
+        required: false
+        default: ""
+      job_id:
+        description: "Optional TeleHub ingest job id for webhook correlation"
+        required: false
+        default: ""
+      webhook_base:
+        description: "Optional webhook base URL overriding secret"
+        required: false
+        default: ""
+      variants:
+        description: "Ignored (kept for compatibility): the original is always uploaded as downloaded"
+        required: false
+        default: "auto"
+      orig_lang:
+        description: "Ignored (kept for compatibility)"
+        required: false
+        default: ""
+      channel_id:
+        description: "Optional Telegram target storage vault channel ID overriding TG_CHANNEL_ID secret"
+        required: false
+        default: ""
+      stealth_filename:
+        description: "If true, upload neutral blob_<hash>.bin.001 names with empty caption to Telegram"
+        required: false
+        default: "false"
+
+concurrency:
+  group: leech-${{ inputs.job_id }}
+  cancel-in-progress: true
+
+jobs:
+  leech:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare work disk
+        env:
+          MIN_FREE_GB: "40"
+        run: |
+          echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+          # work on the bigger temporary disk when the runner has one (large 4K sources)
+          if [ -d /mnt ] && [ "$(df --output=avail -B1G /mnt | tail -1)" -gt "$(df --output=avail -B1G / | tail -1)" ]; then
+            sudo mkdir -p /mnt/work && sudo chown "$USER" /mnt/work
+            mkdir -p /mnt/work/leech_work /mnt/work/parts /mnt/work/variants
+            ln -sfn /mnt/work/leech_work leech_work; ln -sfn /mnt/work/parts parts; ln -sfn /mnt/work/variants variants
+          fi
+          mkdir -p leech_work
+          free=$(df --output=avail -B1G leech_work/ | tail -1)
+          # deleting the preinstalled SDKs takes ~2 minutes: only when the work disk is short of space
+          if (( free < MIN_FREE_GB )); then
+            echo "only ${free} GB free on the work disk, removing preinstalled SDKs"
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          else
+            echo "${free} GB free on the work disk, no cleanup needed"
+          fi
+          df -h / /mnt 2>/dev/null || df -h /
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-pyrofork-tgcrypto-v1
+
+      - name: Install tools
+        run: |
+          need=()
+          for t in ffmpeg:ffmpeg aria2c:aria2 jq:jq; do command -v "${t%%:*}" >/dev/null || need+=("${t##*:}"); done
+          if (( ${#need[@]} )); then
+            echo "installing: ${need[*]}"
+            # try the package lists baked into the image first; refresh them only if that fails
+            sudo apt-get install -y -qq --no-install-recommends "${need[@]}" >/dev/null 2>&1 || \
+              { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "${need[@]}" >/dev/null; }
+          fi
+          python3 -m pip install --quiet pyrofork tgcrypto
+          ffmpeg -version | head -1
+
+      - name: Download
+        env:
+          INPUT_URL: ${{ inputs.video_url }}
+          INPUT_HEADERS: ${{ inputs.headers_json }}
+          WEBHOOK_URL: ${{ inputs.webhook_base != '' && inputs.webhook_base || secrets.VPS_WEBHOOK_URL }}
+          VPS_API_KEY: ${{ secrets.VPS_API_KEY }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          export PROGRESS_URL="${WEBHOOK_URL/external-complete/external-progress}"
+          SKIP_SPLIT=1 bash scripts/leech.sh "$INPUT_URL" video "$INPUT_HEADERS"
+
+      - name: Plan upload (original as downloaded)
+        env:
+          QUALITY: ${{ inputs.quality }}
+        run: |
+          python3 scripts/transcode.py --input "$(cat leech_work/source_path)" --out-dir variants --quality "$QUALITY"
+
+      - name: Prepare and upload each version
+        env:
+          TITLE: ${{ inputs.title }}
+          YEAR: ${{ inputs.year }}
+          IMDB: ${{ inputs.imdb_id }}
+          TMDB: ${{ inputs.tmdb_id }}
+          MTYPE: ${{ inputs.media_type }}
+          SEASON: ${{ inputs.season }}
+          EPISODE: ${{ inputs.episode }}
+          EPTITLE: ${{ inputs.episode_title }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_BOT_TOKEN_2: ${{ secrets.TG_BOT_TOKEN_2 }}
+          TG_BOT_TOKEN_3: ${{ secrets.TG_BOT_TOKEN_3 }}
+          TG_BOT_TOKEN_4: ${{ secrets.TG_BOT_TOKEN_4 }}
+          TG_BOT_TOKEN_5: ${{ secrets.TG_BOT_TOKEN_5 }}
+          TG_BOT_TOKEN_6: ${{ secrets.TG_BOT_TOKEN_6 }}
+          TG_BOT_TOKEN_7: ${{ secrets.TG_BOT_TOKEN_7 }}
+          TG_BOT_TOKEN_8: ${{ secrets.TG_BOT_TOKEN_8 }}
+          TG_BOT_TOKEN_9: ${{ secrets.TG_BOT_TOKEN_9 }}
+          TG_BOT_TOKEN_10: ${{ secrets.TG_BOT_TOKEN_10 }}
+          TG_BOT_TOKEN_11: ${{ secrets.TG_BOT_TOKEN_11 }}
+          TG_BOT_TOKEN_12: ${{ secrets.TG_BOT_TOKEN_12 }}
+          TG_BOT_TOKEN_13: ${{ secrets.TG_BOT_TOKEN_13 }}
+          TG_BOT_TOKEN_14: ${{ secrets.TG_BOT_TOKEN_14 }}
+          TG_BOT_TOKEN_15: ${{ secrets.TG_BOT_TOKEN_15 }}
+          TG_BOT_TOKEN_16: ${{ secrets.TG_BOT_TOKEN_16 }}
+          TG_BOT_TOKEN_17: ${{ secrets.TG_BOT_TOKEN_17 }}
+          TG_BOT_TOKEN_18: ${{ secrets.TG_BOT_TOKEN_18 }}
+          TG_BOT_TOKEN_19: ${{ secrets.TG_BOT_TOKEN_19 }}
+          TG_BOT_TOKEN_20: ${{ secrets.TG_BOT_TOKEN_20 }}
+          TG_CHANNEL_ID: ${{ inputs.channel_id != '' && inputs.channel_id || secrets.TG_CHANNEL_ID }}
+          STEALTH_FILENAME: ${{ inputs.stealth_filename }}
+          WEBHOOK_URL: ${{ inputs.webhook_base != '' && inputs.webhook_base || secrets.VPS_WEBHOOK_URL }}
+          VPS_API_KEY: ${{ secrets.VPS_API_KEY }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          export PROGRESS_URL="${WEBHOOK_URL/external-complete/external-progress}"
+          echo '[]' > all_parts.json
+          echo '[]' > all_meta.json
+          n=$(jq length variants/plan.json)
+          for i in $(seq 0 $((n - 1))); do
+            file=$(jq -r ".[$i].file" variants/plan.json)
+            kind=$(jq -r ".[$i].kind" variants/plan.json)
+            quality=$(jq -r ".[$i].quality" variants/plan.json)
+            echo "=== version $((i + 1))/$n: $kind ($quality) $(du -h "$file" | cut -f1)"
+            bash scripts/split.sh "$file" parts
+            rm -rf parts/final
+            python3 scripts/prepare.py \
+              --title "$TITLE" --year "$YEAR" --quality "$quality" \
+              --imdb-id "$IMDB" --tmdb-id "$TMDB" --media-type "$MTYPE" \
+              --season "$SEASON" --episode "$EPISODE" --episode-title "$EPTITLE" \
+              --ext "$(cat parts/ext)" \
+              --audio-langs "$(jq -r ".[$i].audio // \"\"" variants/plan.json)" \
+              --sub-langs "$(jq -r ".[$i].subs // \"\"" variants/plan.json)" \
+              --duration "$(jq -r ".[$i].duration // 0" variants/plan.json)"
+            if [ "$STEALTH_FILENAME" = "true" ]; then
+              STEALTH_ID=$(printf "%s-%s-%s-%s" "$JOB_ID" "$TITLE" "$quality" "$i" | sha256sum | cut -c1-10)
+              idx=1
+              for pf in parts/final/*; do
+                mv "$pf" "$(printf "parts/final/blob_%s.bin.%03d" "$STEALTH_ID" "$idx")"
+                idx=$((idx + 1))
+              done
+              : > caption.txt
+              echo "--- stealth mode enabled: blob_${STEALTH_ID}.bin.001.. ($((idx - 1)) parts)"
+            else
+              echo "--- caption:"; cat caption.txt; echo
+            fi
+            PARTS_JSON=parts_$i.json python3 scripts/upload.py --channel "$TG_CHANNEL_ID" --caption-file caption.txt parts/final/*
+            jq -s '.[0] + .[1]' all_parts.json "parts_$i.json" > tmp.json && mv tmp.json all_parts.json
+            jq --arg kind "$kind" --argjson v "$(jq ".[$i]" variants/plan.json)" '. + {kind: $kind, vmaf: $v.vmaf}' meta.json > "meta_$i.json"
+            jq -s '.[0] + [.[1]]' all_meta.json "meta_$i.json" > tmp.json && mv tmp.json all_meta.json
+            rm -rf parts/final
+          done
+          # webhook payload: first (main) version as meta, all versions listed, all uploaded parts
+          jq '.[0] + {versions: .}' all_meta.json > meta.json
+          cp all_parts.json parts.json
+
+      - name: Notify VPS webhook
+        if: always()
+        env:
+          WEBHOOK_URL: ${{ inputs.webhook_base != '' && inputs.webhook_base || secrets.VPS_WEBHOOK_URL }}
+          VPS_API_KEY: ${{ secrets.VPS_API_KEY }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "no webhook configured, skipping"
+            exit 0
+          fi
+          python3 - <<'EOF'
+          import json, os, urllib.request
+          meta = {}
+          try:
+              meta = json.load(open("meta.json"))
+          except Exception:
+              pass
+          parts = []
+          try:
+              parts = json.load(open("parts.json"))
+          except Exception:
+              pass
+          failure_reason = ""
+          for cand in ("failure_reason.txt", "/tmp/failure_reason.txt"):
+              try:
+                  failure_reason = open(cand).read().strip()[:200]
+                  break
+              except Exception:
+                  pass
+          payload = {
+              "status": os.environ["JOB_STATUS"],
+              "failure_reason": failure_reason,
+              "title": """${{ inputs.title }}""",
+              "year": """${{ inputs.year }}""",
+              "quality": """${{ inputs.quality }}""",
+              "imdb_id": """${{ inputs.imdb_id }}""",
+              "tmdb_id": """${{ inputs.tmdb_id }}""",
+              "media_type": """${{ inputs.media_type }}""",
+              "season": """${{ inputs.season }}""",
+              "episode": """${{ inputs.episode }}""",
+              "job_id": """${{ inputs.job_id }}""",
+              "meta": meta,
+              "parts": parts,
+          }
+          req = urllib.request.Request(
+              os.environ["WEBHOOK_URL"],
+              data=json.dumps(payload).encode(),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "TeleHub-Pipeline/1.0",
+                  "X-API-Key": os.environ.get("VPS_API_KEY", ""),
+              },
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  print("webhook:", r.status)
+          except Exception as e:
+              print("webhook failed (non-fatal):", e)
+          EOF
