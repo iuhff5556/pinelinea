@@ -31,7 +31,7 @@ def safe_name(title, year, quality, ext, season=None, episode=None):
 def probe_media(path):
     """ffprobe codec/audio/hdr/duration/bitrate tu file video. Tra ve token cho ten file + caption."""
     import subprocess
-    out = {"codec_token": "", "audio_token": "", "hdr_token": "", "bitrate_mbps": 0.0, "duration_sec": 0.0}
+    out = {"codec_token": "", "audio_token": "", "hdr_token": "", "bitrate_mbps": 0.0, "duration_sec": 0.0, "height": 0, "audio_langs": "", "sub_langs": ""}
     try:
         raw = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", path],
@@ -75,6 +75,19 @@ def probe_media(path):
             out["bitrate_mbps"] = round(size * 8 / dur / 1e6, 1)
     except Exception:
         pass
+    try:
+        out["height"] = int(v.get("height") or 0)
+        def _langs(kind):
+            seen = []
+            for st in streams:
+                lg = ((st.get("tags") or {}).get("language") or "").strip().lower()
+                if st.get("codec_type") == kind and re.fullmatch(r"[a-z]{2,3}", lg) and lg not in ("und", "zxx") and lg not in seen:
+                    seen.append(lg)
+            return ",".join(seen)
+        out["audio_langs"] = _langs("audio")
+        out["sub_langs"] = _langs("subtitle")
+    except Exception:
+        pass
     return out
 
 
@@ -83,6 +96,7 @@ def main() -> int:
     ap.add_argument("--title", required=True)
     ap.add_argument("--year", default="")
     ap.add_argument("--quality", default="")
+    ap.add_argument("--audio-tag", default="")
     ap.add_argument("--imdb-id", default="")
     ap.add_argument("--tmdb-id", default="")
     ap.add_argument("--media-type", default="movie")
@@ -105,7 +119,14 @@ def main() -> int:
     hdr_tok = probe.get("hdr_token", "")
     extra_tokens = ".".join(t for t in (codec_tok, audio_tok, hdr_tok) if t)
 
-    filename = safe_name(args.title, args.year or None, args.quality, args.ext, season, episode)
+    eff_quality = (args.quality or "").strip()
+    if not eff_quality:
+        h = probe.get("height") or 0
+        eff_quality = "2160p" if h >= 2000 else "1080p" if h >= 1000 else "720p" if h >= 680 else "SD"
+    atag = re.sub(r"[^\w.-]+", "", (args.audio_tag or "").strip())
+    if atag and atag.lower() not in eff_quality.lower():
+        extra_tokens = ".".join(t for t in (atag, extra_tokens) if t)
+    filename = safe_name(args.title, args.year or None, eff_quality, args.ext, season, episode)
     if extra_tokens:
         stem, dot, ext = filename.rpartition(".")
         # chen token vao truoc extension (sau quality)
@@ -124,7 +145,9 @@ def main() -> int:
         ids.append(f"tmdb={args.tmdb_id}")
     if ids:
         lines.append(" ".join(ids))
-    langs = " ".join(f"{k}={v}" for k, v in (("audio", args.audio_langs.strip()), ("subs", args.sub_langs.strip()))
+    a_langs = args.audio_langs.strip() or probe.get("audio_langs", "")
+    s_langs = args.sub_langs.strip() or probe.get("sub_langs", "")
+    langs = " ".join(f"{k}={v}" for k, v in (("audio", a_langs), ("subs", s_langs))
                      if re.fullmatch(r"[a-z]{2,3}(,[a-z]{2,3})*", v))
     if langs:
         lines.append(langs)
