@@ -606,11 +606,14 @@ PYS
   NSEG=$(wc -l < "$WORK/seglist.txt" | tr -d ' ')
   echo "[leech] downloading $NSEG segments"
   echo "$NSEG" > "$WORK/expected_segs"
-  python3 - "$WORK/seglist.txt" "$SEGDIR" "$BROWSER_UA" "$HEADERS_JSON" <<'PYD' || { echo "[leech] segment download failed"; exit 8; }
-import sys, subprocess, json
+  python3 - "$WORK/seglist.txt" "$SEGDIR" "$BROWSER_UA" "$HEADERS_JSON" "$URL" "${MOVY_WARM:-}" <<'PYD' || { echo "[leech] segment download failed"; exit 8; }
+import sys, os, re, subprocess, json, time, random, threading
 from concurrent.futures import ThreadPoolExecutor
 
 seglist, segdir, ua, headers_json = sys.argv[1:5]
+playlist_url = sys.argv[5] if len(sys.argv) > 5 else ""
+movy_warm = sys.argv[6] if len(sys.argv) > 6 else ""
+
 entries = []
 for line in open(seglist):
     line = line.rstrip("\n")
@@ -628,8 +631,6 @@ try:
 except Exception:
     pass
 
-import time, random, threading
-
 rate_limit_until = [0.0]
 rl_lock = threading.Lock()
 
@@ -645,38 +646,102 @@ def wait_gate():
             return
         time.sleep(min(remaining, 5) + random.random())
 
-def dl(entry):
+def dl(entry, retries=6):
     idx, url = entry
     out = f"{segdir}/seg_{idx}"
-    cmd = ["curl", "-sS", "--fail", "--connect-timeout", "15", "--max-time", "45", "--retry", "2", "--retry-delay", "2", "--retry-all-errors",
+    cmd = ["curl", "-sS", "--fail", "--connect-timeout", "15", "--max-time", "45",
+           "--retry", "2", "--retry-delay", "2", "--retry-all-errors",
            "-A", ua] + extra + ["-o", out, url]
-    for attempt in range(6):
+    last_err = ""
+    for attempt in range(retries):
         wait_gate()
         r = subprocess.run(cmd, capture_output=True)
-        if r.returncode == 0:
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
             return None
-        err = r.stderr.decode()
-        if " 403" in err or " 502" in err or " 429" in err:
+        last_err = r.stderr.decode("utf-8", "ignore")
+        if " 403" in last_err or " 502" in last_err or " 429" in last_err:
             note_failure()
-            time.sleep(10 + random.random() * 10)
+            time.sleep(6 + random.random() * 8)
         else:
             time.sleep(2)
-    return f"seg {idx} failed: {r.stderr.decode()[:120]}"
+    return (idx, f"seg {idx} failed: {last_err[:120]}")
 
-errors = []
+def refresh_playlist_urls():
+    if not playlist_url:
+        return {}
+    if movy_warm:
+        subprocess.run(["curl", "-sS", "--max-time", "25", "-A", ua, movy_warm],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+    r = subprocess.run(["curl", "-sS", "--fail", "--max-time", "25", "-A", ua] + extra + [playlist_url],
+                       capture_output=True)
+    if r.returncode != 0:
+        return {}
+    doc = r.stdout.decode("utf-8", "ignore")
+    base = playlist_url.rsplit("/", 1)[0] + "/"
+    origin = "/".join(playlist_url.split("/")[:3])
+    def absu(u):
+        if u.startswith("http"):
+            return u
+        if u.startswith("/"):
+            return origin + u
+        return base + u
+    segs = []
+    m_map = re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc)
+    if m_map:
+        segs.append(absu(m_map.group(1)))
+    for ln in doc.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        segs.append(absu(ln))
+    return {f"{i:08d}": u for i, u in enumerate(segs)}
+
+# Gentler concurrency for Movy / boldnexus CDN to avoid 403 burst WAF
+is_movy = ("movy" in playlist_url.lower()) or bool(movy_warm)
+workers = 5 if is_movy else 10
+
+failed = {}
 done = 0
-with ThreadPoolExecutor(max_workers=10) as ex:
+with ThreadPoolExecutor(max_workers=workers) as ex:
     for res in ex.map(dl, entries):
         done += 1
         if res:
-            errors.append(res)
+            failed[res[0]] = res[1]
         if done % 100 == 0:
             print(f"[hls] {done}/{len(entries)}", flush=True)
-if errors:
-    print("\n".join(errors[:5]))
-    print(f"[hls] {len(errors)} segments failed")
-    sys.exit(1)
-print(f"[hls] all {len(entries)} segments downloaded")
+
+# Recovery passes: refresh signed playlist URLs and retry ONLY failed segments slowly
+for rnd in range(1, 4):
+    if not failed:
+        break
+    print(f"[hls] recovery round {rnd}/3 for {len(failed)} failed segment(s) — refreshing playlist...", flush=True)
+    time.sleep(5 * rnd)
+    fresh_map = refresh_playlist_urls()
+    url_map = dict(entries)
+    retry_list = [(idx, fresh_map.get(idx, url_map[idx])) for idx in sorted(failed.keys())]
+    still_failed = {}
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for res in ex.map(lambda e: dl(e, retries=4), retry_list):
+            if res:
+                still_failed[res[0]] = res[1]
+    failed = still_failed
+
+if failed:
+    # Allow skipping up to max(3, 1%) permanently dead upstream segments so 99%+ episodes still succeed
+    max_skip = min(3, max(1, len(entries) // 100))
+    if len(failed) <= max_skip and len(entries) >= 50:
+        print(f"[hls] WARNING: skipping {len(failed)}/{len(entries)} permanently 403 upstream segment(s): {list(failed.keys())}", flush=True)
+        for idx in failed:
+            p = f"{segdir}/seg_{idx}"
+            if os.path.exists(p):
+                os.remove(p)
+    else:
+        print("\n".join(list(failed.values())[:5]))
+        print(f"[hls] {len(failed)} segments failed")
+        sys.exit(1)
+
+print(f"[hls] downloaded {len(entries) - len(failed)}/{len(entries)} segments")
 PYD
 
   # decrypt AES-128 HLS segments if playlist uses #EXT-X-KEY:METHOD=AES-128
