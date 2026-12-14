@@ -43,6 +43,108 @@ if [[ -n "${PROGRESS_URL:-}" && -n "${JOB_ID:-}" ]]; then
   trap 'kill $PROG_PID 2>/dev/null || true' EXIT
 fi
 
+
+# Resolve AbyssCDN (abysscdn.com/?v=...) to its signed storage.googleapis.com MP4 via headless Chrome CDP
+if [[ "$URL" == *"abysscdn.com"* ]]; then
+  echo "[leech] AbyssCDN detected ($URL) — resolving direct MP4 via headless Chrome..."
+  CHROME_BIN=$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)
+  if [[ -z "$CHROME_BIN" ]]; then
+    echo "[leech] ERROR: google-chrome not found on runner for AbyssCDN" >&2
+    exit 1
+  fi
+  ABYSS_MP4=$(node --experimental-websocket - "$URL" "$CHROME_BIN" <<'ABYSS_EOF'
+const http = require("http");
+const { spawn } = require("child_process");
+const targetUrl = process.argv[2];
+const chromeBin = process.argv[3];
+
+(async () => {
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(`<style>*{margin:0;padding:0;background:#000}</style><iframe width="100%" height="100%" src="${targetUrl}" frameborder="0" allowfullscreen></iframe>`);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+
+  const chrome = spawn(chromeBin, [
+    "--headless=new",
+    "--no-sandbox",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--remote-debugging-port=9222",
+    "--window-size=1280,720",
+    "about:blank",
+  ], { stdio: "ignore" });
+
+  let tab = null;
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      const r = await fetch(`http://127.0.0.1:9222/json/new?http://127.0.0.1:${port}/`, { method: "PUT" });
+      if (r.ok) { tab = await r.json(); break; }
+    } catch {}
+  }
+  if (!tab) { chrome.kill("SIGKILL"); srv.close(); process.exit(1); }
+
+  const ws = new WebSocket(tab.webSocketDebuggerUrl);
+  let id = 1;
+  const send = (method, params = {}, sessionId = undefined) => new Promise((resolve) => {
+    const mid = id++;
+    const fn = (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.id === mid) { ws.removeEventListener("message", fn); resolve(m.result); }
+    };
+    ws.addEventListener("message", fn);
+    const msg = { id: mid, method, params };
+    if (sessionId) msg.sessionId = sessionId;
+    ws.send(JSON.stringify(msg));
+  });
+
+  await new Promise((r) => ws.addEventListener("open", r));
+  await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+
+  let foundUrl = "";
+  ws.addEventListener("message", (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.method === "Target.attachedToTarget") {
+      const sid = m.params.sessionId;
+      send("Network.enable", {}, sid);
+      send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sid);
+    }
+    if (m.method === "Network.responseReceived" && !foundUrl) {
+      const r = m.params.response || {};
+      const ct = String(r.mimeType || "").toLowerCase();
+      if ((ct.includes("video/mp4") || /storage\.googleapis\.com.*\.mp4/i.test(r.url || "")) && r.status >= 200 && r.status < 300) {
+        foundUrl = r.url;
+      }
+    }
+  });
+
+  for (let attempt = 0; attempt < 12 && !foundUrl; attempt++) {
+    await new Promise((r) => setTimeout(r, 2500));
+    if (attempt === 1 || attempt === 3 || attempt === 5) {
+      await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 640, y: 360, button: "left", clickCount: 1 });
+      await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 640, y: 360, button: "left", clickCount: 1 });
+    }
+  }
+
+  try { ws.close(); } catch {}
+  try { chrome.kill("SIGKILL"); } catch {}
+  srv.close();
+  if (!foundUrl) process.exit(2);
+  process.stdout.write(foundUrl);
+})();
+ABYSS_EOF
+  ) || true
+  if [[ -z "$ABYSS_MP4" ]]; then
+    echo "[leech] ERROR: Failed to extract direct MP4 from AbyssCDN" >&2
+    exit 1
+  fi
+  echo "[leech] Resolved AbyssCDN MP4 (${#ABYSS_MP4} chars)"
+  URL="$ABYSS_MP4"
+  HEADERS_JSON='{"Referer":"https://abysscdn.com/"}'
+fi
+
 header_args=()
 if [[ -n "$HEADERS_JSON" && "$HEADERS_JSON" != "{}" ]]; then
   while IFS= read -r line; do
