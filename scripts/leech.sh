@@ -122,7 +122,9 @@ const sizeFile = process.argv[5];
   await new Promise((r) => ws.addEventListener("open", r));
   await send("Page.enable");
   await send("Network.enable");
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://clbphimxua.com/__telehub_embed__" }] });
   await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  const embedHtml = `<!doctype html><html><body style="margin:0;background:#000"><iframe src="${targetUrl.replace(/"/g, "&quot;")}" width="1280" height="720" frameborder="0" allowfullscreen></iframe></body></html>`;
   await send("Page.addScriptToEvaluateOnNewDocument", {
     source: 'Object.defineProperty(navigator, "webdriver", { get: () => undefined });'
   });
@@ -133,12 +135,23 @@ const sizeFile = process.argv[5];
 
   ws.addEventListener("message", async (ev) => {
     const m = JSON.parse(ev.data);
+    if (m.method === "Fetch.requestPaused") {
+      try {
+        await send("Fetch.fulfillRequest", {
+          requestId: m.params.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+          body: Buffer.from(embedHtml).toString("base64"),
+        });
+      } catch {}
+      return;
+    }
     if (m.method === "Target.attachedToTarget") {
       const sid = m.params.sessionId;
       const ti = m.params.targetInfo || {};
       try {
         if (ti.type === "service_worker") {
-          if ((ti.url || "").includes("abyssplayer")) swSid = sid;
+          if (/abyss|sw\.import/i.test(ti.url || "")) swSid = sid;
           await send("Runtime.evaluate", {
             expression: `(() => {
               const orig = self.addEventListener.bind(self);
@@ -184,7 +197,7 @@ const sizeFile = process.argv[5];
     }
   });
 
-  await send("Page.navigate", { url: targetUrl, referrer: "https://clbphimxua.com/" });
+  await send("Page.navigate", { url: "https://clbphimxua.com/__telehub_embed__" });
   for (let attempt = 0; attempt < 14 && (!foundUrl || !swSid); attempt++) {
     await new Promise((r) => setTimeout(r, 2000));
     if (attempt === 2 || attempt === 5 || attempt === 8 || attempt === 11) {
