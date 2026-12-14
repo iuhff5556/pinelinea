@@ -366,123 +366,153 @@ async function startAbyssSession(sessionNum, preferredLabel) {
 
 (async () => {
   const CHUNK = 2 * 1024 * 1024; // 2 MiB matches Abyss native chunk alignment
+  const WORKERS = 4; // 4 parallel Range streams to overcome Abyss per-connection ~200 KB/s throttle
   const MAX_SESSIONS = 20;
-  let offset = 0;
   let totalSize = 0;
   let chosenLabel = "";
   let sessionCount = 0;
   let sess = null;
   let fd = null;
+  let downloadedBytes = 0;
+  let lastLoggedBucket = 0;
+  const queue = [];
+
+  async function fetchRange(activeSess, start, end) {
+    const res = await activeSess.send("Runtime.evaluate", {
+      awaitPromise: true,
+      returnByValue: true,
+      expression: `(async () => {
+        let rp = null;
+        const req = new Request(${JSON.stringify(activeSess.streamUrl)}, {
+          headers: { Range: "bytes=${start}-${end}" }
+        });
+        self.__origFetchHandler({
+          request: req,
+          clientId: self.__lastClientId || "",
+          respondWith: (p) => { rp = Promise.resolve(p); },
+          waitUntil: () => {},
+        });
+        const resp = await Promise.race([
+          rp,
+          new Promise((_, rej) => setTimeout(() => rej(new Error("SW header timeout")), 25000)),
+        ]);
+        if (!resp || (resp.status !== 200 && resp.status !== 206)) {
+          return { ok: false, err: "HTTP " + (resp && resp.status) };
+        }
+        const reader = resp.body.getReader();
+        const parts = [];
+        let total = 0;
+        const deadline = Date.now() + 50000;
+        while (Date.now() < deadline) {
+          const step = await Promise.race([
+            reader.read(),
+            new Promise((r) => setTimeout(() => r({ __idle: true }), 15000)),
+          ]);
+          if (step.__idle) {
+            try { reader.cancel(); } catch {}
+            break;
+          }
+          if (step.done) break;
+          if (step.value && step.value.length) {
+            parts.push(step.value);
+            total += step.value.length;
+          }
+        }
+        if (total === 0) return { ok: false, err: "0 bytes read (idle)" };
+        const u8 = new Uint8Array(total);
+        let pos = 0;
+        for (const part of parts) { u8.set(part, pos); pos += part.length; }
+        let bin = "";
+        for (let i = 0; i < u8.length; i += 32768) {
+          bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768));
+        }
+        return { ok: true, b64: btoa(bin), got: total };
+      })()`,
+    }, activeSess.swSid, 60000);
+    return res && res.result && res.result.value;
+  }
 
   try {
     fd = fs.openSync(outPath, "w");
-    while (totalSize === 0 || offset < totalSize) {
+    while (totalSize === 0 || queue.length > 0) {
       if (!sess) {
         sessionCount++;
         if (sessionCount > MAX_SESSIONS) {
-          throw new Error(`Exceeded max ${MAX_SESSIONS} Chrome/SW sessions at ${offset}/${totalSize}`);
+          throw new Error(`Exceeded max ${MAX_SESSIONS} Chrome/SW sessions at ${downloadedBytes}/${totalSize}`);
         }
         if (sessionCount > 1) {
-          console.log(`[abyss] Refreshing Chrome/SW session #${sessionCount} — resuming ${chosenLabel} from ${(offset / 1048576).toFixed(1)} MiB...`);
+          console.log(`[abyss] Refreshing Chrome/SW session #${sessionCount} — resuming ${chosenLabel} (${(downloadedBytes / 1048576).toFixed(1)}/${(totalSize / 1048576).toFixed(1)} MiB)...`);
         }
         sess = await startAbyssSession(sessionCount, chosenLabel);
         if (!totalSize) {
           totalSize = sess.totalSize;
           chosenLabel = sess.label;
           if (sizePath) { try { fs.writeFileSync(sizePath, String(totalSize)); } catch {} }
-          console.log(`[abyss] Levels: [${(sess.levels || []).join(", ")}] -> Selected HIGHEST: ${chosenLabel} (${(totalSize / 1048576).toFixed(1)} MiB) — streaming decrypted chunks...`);
+          // Pre-allocate sparse file & enqueue all 2 MiB ranges
+          for (let off = 0; off < totalSize; off += CHUNK) {
+            queue.push({ start: off, end: Math.min(off + CHUNK - 1, totalSize - 1) });
+          }
+          console.log(`[abyss] Levels: [${(sess.levels || []).join(", ")}] -> Selected HIGHEST: ${chosenLabel} (${(totalSize / 1048576).toFixed(1)} MiB) — streaming with ${WORKERS} parallel workers...`);
         } else if (sess.totalSize !== totalSize) {
           throw new Error(`Resumed stream size mismatch: expected ${totalSize}, got ${sess.totalSize}`);
         }
       }
 
-      const end = Math.min(offset + CHUNK - 1, totalSize - 1);
-      let gotBytes = 0;
+      let sessionBroken = false;
+      const activeSess = sess;
+      const tStart = Date.now();
 
-      for (let retry = 0; retry < 3; retry++) {
-        try {
-          const res = await sess.send("Runtime.evaluate", {
-            awaitPromise: true,
-            returnByValue: true,
-            expression: `(async () => {
-              let rp = null;
-              const req = new Request(${JSON.stringify(sess.streamUrl)}, {
-                headers: { Range: "bytes=${offset}-${end}" }
-              });
-              self.__origFetchHandler({
-                request: req,
-                clientId: self.__lastClientId || "",
-                respondWith: (p) => { rp = Promise.resolve(p); },
-                waitUntil: () => {},
-              });
-              const resp = await Promise.race([
-                rp,
-                new Promise((_, rej) => setTimeout(() => rej(new Error("SW header timeout")), 25000)),
-              ]);
-              if (!resp || (resp.status !== 200 && resp.status !== 206)) {
-                return { ok: false, err: "HTTP " + (resp && resp.status) };
+      async function worker() {
+        while (!sessionBroken && queue.length > 0) {
+          const item = queue.shift();
+          if (!item) break;
+          let gotBytes = 0;
+          for (let retry = 0; retry < 3; retry++) {
+            if (sessionBroken) break;
+            try {
+              const val = await fetchRange(activeSess, item.start, item.end);
+              if (val && val.ok && val.b64) {
+                const buf = Buffer.from(val.b64, "base64");
+                fs.writeSync(fd, buf, 0, buf.length, item.start);
+                gotBytes = buf.length;
+                break;
               }
-              const reader = resp.body.getReader();
-              const parts = [];
-              let total = 0;
-              const deadline = Date.now() + 45000;
-              while (Date.now() < deadline) {
-                const step = await Promise.race([
-                  reader.read(),
-                  new Promise((r) => setTimeout(() => r({ __idle: true }), 15000)),
-                ]);
-                if (step.__idle) {
-                  try { reader.cancel(); } catch {}
-                  break;
-                }
-                if (step.done) break;
-                if (step.value && step.value.length) {
-                  parts.push(step.value);
-                  total += step.value.length;
-                }
-              }
-              if (total === 0) return { ok: false, err: "0 bytes read (idle)" };
-              const u8 = new Uint8Array(total);
-              let pos = 0;
-              for (const part of parts) { u8.set(part, pos); pos += part.length; }
-              let bin = "";
-              for (let i = 0; i < u8.length; i += 32768) {
-                bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768));
-              }
-              return { ok: true, b64: btoa(bin), got: total };
-            })()`,
-          }, sess.swSid, 55000);
-
-          const val = res && res.result && res.result.value;
-          if (val && val.ok && val.b64) {
-            const buf = Buffer.from(val.b64, "base64");
-            fs.writeSync(fd, buf, 0, buf.length, offset);
-            gotBytes = buf.length;
+              console.error(`[abyss] chunk ${item.start}-${item.end} retry ${retry + 1}:`, JSON.stringify(val));
+            } catch (err) {
+              console.error(`[abyss] chunk ${item.start}-${item.end} retry ${retry + 1} err:`, err.message);
+            }
+            await new Promise((r) => setTimeout(r, 1200 * (retry + 1)));
+          }
+          if (gotBytes === 0) {
+            queue.unshift(item);
+            sessionBroken = true;
             break;
           }
-          console.error(`[abyss] chunk ${offset}-${end} retry ${retry + 1}:`, JSON.stringify(val || res));
-        } catch (err) {
-          console.error(`[abyss] chunk ${offset}-${end} retry ${retry + 1} err:`, err.message);
+          const expected = item.end - item.start + 1;
+          if (gotBytes < expected) {
+            // Re-enqueue remaining tail of partial chunk
+            queue.unshift({ start: item.start + gotBytes, end: item.end });
+          }
+          downloadedBytes += gotBytes;
+          const bucket = Math.floor((downloadedBytes / totalSize) * 20);
+          if (bucket > lastLoggedBucket || downloadedBytes >= totalSize) {
+            lastLoggedBucket = bucket;
+            const pct = Math.min(100, Math.round((downloadedBytes / totalSize) * 100));
+            const dt = Math.max(1, (Date.now() - tStart) / 1000);
+            console.log(`[abyss] Downloaded ${(downloadedBytes / 1048576).toFixed(1)} / ${(totalSize / 1048576).toFixed(1)} MiB (${pct}%)`);
+          }
         }
-        await new Promise((r) => setTimeout(r, 1500 * (retry + 1)));
       }
 
-      if (gotBytes === 0) {
+      await Promise.all(Array.from({ length: WORKERS }, worker));
+
+      if (sessionBroken && queue.length > 0) {
         try { sess.cleanup(); } catch {}
         sess = null;
         await new Promise((r) => setTimeout(r, 2000));
-        continue;
-      }
-
-      const prevPct = Math.floor((offset / totalSize) * 20);
-      offset += gotBytes;
-      const curPct = Math.floor((offset / totalSize) * 20);
-      if (curPct > prevPct || offset >= totalSize) {
-        const pct = Math.min(100, Math.round((offset / totalSize) * 100));
-        console.log(`[abyss] Downloaded ${(offset / 1048576).toFixed(1)} / ${(totalSize / 1048576).toFixed(1)} MiB (${pct}%)`);
       }
     }
-    console.log(`[abyss] Complete! Written ${offset} bytes (${chosenLabel}) across ${sessionCount} session(s)`);
+    console.log(`[abyss] Complete! Written ${downloadedBytes} bytes (${chosenLabel}) across ${sessionCount} session(s)`);
   } catch (err) {
     console.error("[abyss] Aborting:", err.message || err);
     process.exitCode = 3;
