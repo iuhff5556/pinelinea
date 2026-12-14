@@ -45,6 +45,24 @@ fi
 
 
 PREFETCHED=0
+# Warm per-colo Cloudflare Edge cache for Movy (/pl/<base64>) from the runner's own colo
+if [[ "$URL" == *"movy"* && "$URL" == *"/pl/"* ]]; then
+  MOVY_WARM=$(python3 -c '
+import sys, base64, re
+u = sys.argv[1]
+origin, b64 = u.split("/pl/", 1)
+b64 = b64.split("?")[0]
+b64 += "=" * (-len(b64) % 4)
+dec = base64.urlsafe_b64decode(b64).decode("utf-8", "ignore")
+m = re.search(r"/pl/(movie|series)/([^/?#]+)", dec)
+if m:
+    print(f"{origin}/stream/{m.group(1)}/{m.group(2)}.json")
+' "$URL" 2>/dev/null || true)
+  if [[ -n "$MOVY_WARM" ]]; then
+    echo "[leech] Warming Movy edge cache on runner colo: $MOVY_WARM"
+    curl -sS --max-time 25 "$MOVY_WARM" >/dev/null || true
+  fi
+fi
 # Download AbyssCDN (abysscdn.com/?v=...) decrypted MP4 directly via Chrome CDP + Service Worker replay
 if [[ "$URL" == *"abysscdn.com"* ]]; then
   echo "[leech] AbyssCDN detected ($URL) — downloading decrypted MP4 via headless Chrome CDP..."
