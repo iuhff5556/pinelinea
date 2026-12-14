@@ -557,6 +557,11 @@ elif [[ "$lower_url" != *.mp4 && "$lower_url" != *.mkv && "$lower_url" != *.avi 
   fi
 fi
 
+if [[ "$IS_HLS" != "1" ]] && [[ -n "${MOVY_WARM:-}" ]]; then
+  echo "[leech] Movy /pl/ playlist detected — forcing HLS mode"
+  IS_HLS=1
+fi
+
 if [[ "$IS_HLS" == "1" ]]; then
   echo "[leech] HLS input detected"
   SEGDIR="$WORK/segs"
@@ -676,16 +681,29 @@ except Exception:
 
 is_movy = ("movy" in playlist_url.lower()) or bool(movy_warm)
 
+# Fast 5-point HEAD pre-flight probe for Movy: detect expired/403 upstream origin in 3s instead of burning 15m!
+if is_movy and len(entries) >= 20:
+    sample_idxs = [0, len(entries)//4, len(entries)//2, (3*len(entries))//4, len(entries)-1]
+    dead = 0
+    for si in sample_idxs:
+        r = subprocess.run(
+            ["curl", "-sS", "-I", "--max-time", "8", "-o", "/dev/null", "-w", "%{http_code}", "-A", ua] + extra + [entries[si][1]],
+            capture_output=True
+        )
+        code = r.stdout.decode("utf-8", "ignore").strip()
+        if code in ("403", "404", "410"):
+            dead += 1
+    if dead >= 2:
+        print(f"[hls] Movy upstream CDN segments expired/403 ({dead}/5 sampled segments dead) — aborting in 3s to free slot!", flush=True)
+        sys.exit(1)
+
 state_lock = threading.Lock()
 rate_limit_until = [0.0]
-next_slot_ts = [0.0]
-# Adaptive pacing: Movy CDNs (stormoffer.top / boldnexus.top) enforce OpenResty burst limit (~4 rapid segs -> 403)
-min_interval = [1.8 if is_movy else 0.0]
 consec_fail = [0]
 last_ok_ts = [time.time()]
 circuit_open = [False]
-MAX_CONSEC_FAIL = 12
-STALL_TIMEOUT_SEC = 210
+MAX_CONSEC_FAIL = 10
+STALL_TIMEOUT_SEC = 180
 
 def note_ok():
     with state_lock:
@@ -696,8 +714,7 @@ def note_failure(is_rate_limit=False):
     with state_lock:
         consec_fail[0] += 1
         if is_rate_limit:
-            rate_limit_until[0] = max(rate_limit_until[0], time.time() + 12)
-            min_interval[0] = min(3.5, max(min_interval[0] + 0.4, 2.0))
+            rate_limit_until[0] = max(rate_limit_until[0], time.time() + 4)
         if consec_fail[0] >= MAX_CONSEC_FAIL or (time.time() - last_ok_ts[0]) > STALL_TIMEOUT_SEC:
             circuit_open[0] = True
 
@@ -706,35 +723,22 @@ def wait_gate():
         with state_lock:
             if circuit_open[0]:
                 return False
-            now = time.time()
-            rem = rate_limit_until[0] - now
-            if rem <= 0:
-                if min_interval[0] > 0:
-                    wait_slot = next_slot_ts[0] - now
-                    if wait_slot > 0:
-                        next_slot_ts[0] += min_interval[0]
-                    else:
-                        next_slot_ts[0] = now + min_interval[0]
-                        wait_slot = 0.0
-                else:
-                    wait_slot = 0.0
-                break
-        time.sleep(min(rem, 4) + random.random() * 0.5)
-    if wait_slot > 0:
-        time.sleep(wait_slot)
-    return True
+            rem = rate_limit_until[0] - time.time()
+        if rem <= 0:
+            return True
+        time.sleep(min(rem, 3) + random.random() * 0.4)
 
-def dl(entry, retries=4, respect_circuit=True):
+def dl(entry, retries=3):
     idx, url = entry
     out = f"{segdir}/seg_{idx}"
     if os.path.exists(out) and os.path.getsize(out) > 0:
         return None
-    cmd = ["curl", "-sS", "--fail", "--connect-timeout", "12", "--max-time", "35",
+    cmd = ["curl", "-sS", "--fail", "--connect-timeout", "12", "--max-time", "30",
            "--retry", "1", "--retry-delay", "1",
            "-A", ua] + extra + ["-o", out, url]
     last_err = ""
     for attempt in range(retries):
-        if respect_circuit and not wait_gate():
+        if not wait_gate():
             return (idx, "circuit_open")
         r = subprocess.run(cmd, capture_output=True)
         if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
@@ -742,11 +746,10 @@ def dl(entry, retries=4, respect_circuit=True):
             return None
         last_err = r.stderr.decode("utf-8", "ignore")
         is_rl = (" 403" in last_err or " 502" in last_err or " 429" in last_err)
-        if respect_circuit:
-            note_failure(is_rl)
-            if circuit_open[0]:
-                return (idx, f"circuit_open ({last_err[:80]})")
-        time.sleep((8 if is_rl else 2) + random.random() * 2)
+        note_failure(is_rl)
+        if circuit_open[0]:
+            return (idx, f"circuit_open ({last_err[:80]})")
+        time.sleep((2.5 if is_rl else 1.5) + random.random())
     return (idx, f"seg {idx} failed: {last_err[:120]}")
 
 def refresh_playlist_urls():
@@ -780,9 +783,7 @@ def refresh_playlist_urls():
         segs.append(absu(ln))
     return {f"{i:08d}": u for i, u in enumerate(segs)}
 
-workers = 2 if is_movy else 10
-if is_movy:
-    print(f"[hls] Movy anti-burst pacing enabled (workers={workers}, interval={min_interval[0]}s)", flush=True)
+workers = 6 if is_movy else 10
 
 def run_pass(todo, w):
     with state_lock:
@@ -793,12 +794,12 @@ def run_pass(todo, w):
     failed = {}
     done = 0
     with ThreadPoolExecutor(max_workers=w) as ex:
-        for res in ex.map(lambda e: dl(e, retries=4, respect_circuit=True), todo):
+        for res in ex.map(lambda e: dl(e, retries=3), todo):
             done += 1
             if res:
                 failed[res[0]] = res[1]
-            if done % 50 == 0 or done == len(todo):
-                print(f"[hls] {done}/{len(todo)} (interval={min_interval[0]:.1f}s)", flush=True)
+            if done % 100 == 0 or done == len(todo):
+                print(f"[hls] {done}/{len(todo)}", flush=True)
     return failed
 
 failed = run_pass(entries, workers)
@@ -806,13 +807,13 @@ failed = run_pass(entries, workers)
 for rnd in range(1, 3):
     if not failed:
         break
-    print(f"[hls] recovery round {rnd}/2 for {len(failed)} failed segment(s) — cooling down & refreshing playlist...", flush=True)
-    time.sleep(14)
+    print(f"[hls] recovery round {rnd}/2 for {len(failed)} failed segment(s) — refreshing playlist...", flush=True)
+    time.sleep(3 * rnd)
     fresh_map = refresh_playlist_urls()
     url_map = dict(entries)
     retry_list = [(idx, fresh_map.get(idx, url_map[idx])) for idx in sorted(failed.keys())]
     before = len(failed)
-    failed = run_pass(retry_list, 1 if is_movy else 2)
+    failed = run_pass(retry_list, 3)
     if len(failed) == before:
         print(f"[hls] aborting early: 0 progress after playlist refresh ({len(failed)} failed)", flush=True)
         break
