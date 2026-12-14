@@ -72,16 +72,17 @@ if [[ "$URL" == *"abysscdn.com"* ]]; then
     exit 1
   fi
   node --experimental-websocket - "$URL" "$CHROME_BIN" "$WORK/raw.bin" "$WORK/expected_size" <<'ABYSS_EOF'
-const fs = require("fs");
 const { spawn } = require("child_process");
+const fs = require("fs");
+
 const targetUrl = process.argv[2];
 const chromeBin = process.argv[3];
-const outFile = process.argv[4];
-const sizeFile = process.argv[5];
+const outPath = process.argv[4];
+const sizePath = process.argv[5];
 
-async function startAbyssSession(sessionNum) {
+async function startAbyssSession(sessionNum, preferredLabel) {
   const profDir = `/tmp/abyss_chrome_${Date.now()}_${sessionNum}`;
-  const dbgPort = 9222 + ((process.pid + sessionNum * 17) % 500);
+  const dbgPort = 9333 + (sessionNum % 50);
   const chrome = spawn(chromeBin, [
     "--headless=new",
     "--no-sandbox",
@@ -96,197 +97,328 @@ async function startAbyssSession(sessionNum) {
   ], { stdio: "ignore" });
 
   let ws = null;
-  const closeSession = () => {
+  const cleanup = () => {
     try { if (ws) ws.close(); } catch {}
     try { chrome.kill("SIGKILL"); } catch {}
     try { fs.rmSync(profDir, { recursive: true, force: true }); } catch {}
   };
 
-  let tab = null;
-  for (let i = 0; i < 40; i++) {
-    await new Promise((r) => setTimeout(r, 300));
-    try {
-      const r = await fetch(`http://127.0.0.1:${dbgPort}/json/list`);
-      const arr = await r.json();
-      tab = arr.find((t) => t.type === "page");
-      if (tab) break;
-    } catch {}
-  }
-  if (!tab) { closeSession(); throw new Error("Chrome tab failed to start"); }
+  try {
+    let tab = null;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 300));
+      try {
+        const arr = await (await fetch(`http://127.0.0.1:${dbgPort}/json/list`)).json();
+        tab = arr.find((t) => t.type === "page");
+        if (tab) break;
+      } catch {}
+    }
+    if (!tab) throw new Error("Chrome debug target not ready");
 
-  ws = new WebSocket(tab.webSocketDebuggerUrl);
-  let id = 1;
-  const send = (method, params = {}, sessionId = undefined, timeoutMs = 35000) => new Promise((resolve, reject) => {
-    const mid = id++;
-    const timer = setTimeout(() => {
-      ws.removeEventListener("message", fn);
-      reject(new Error(`CDP timeout: ${method}`));
-    }, timeoutMs);
-    const fn = (ev) => {
-      const m = JSON.parse(ev.data);
-      if (m.id === mid) {
+    ws = new WebSocket(tab.webSocketDebuggerUrl);
+    let nextId = 1;
+    const pending = new Map();
+    const listeners = [];
+
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id && pending.has(msg.id)) {
+        const { resolve, reject, timer } = pending.get(msg.id);
         clearTimeout(timer);
-        ws.removeEventListener("message", fn);
-        if (m.error) reject(new Error(m.error.message || JSON.stringify(m.error)));
-        else resolve(m.result);
+        pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else resolve(msg.result);
+        return;
       }
-    };
-    ws.addEventListener("message", fn);
-    const msg = { id: mid, method, params };
-    if (sessionId) msg.sessionId = sessionId;
-    ws.send(JSON.stringify(msg));
-  });
+      for (const fn of listeners) {
+        try { fn(msg); } catch {}
+      }
+    });
 
-  await new Promise((r) => ws.addEventListener("open", r));
-  await send("Page.enable");
-  await send("Network.enable");
-  await send("Fetch.enable", { patterns: [{ urlPattern: "https://clbphimxua.com/__telehub_embed__" }] });
-  await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
-  const embedHtml = `<!doctype html><html><body style="margin:0;background:#000"><iframe src="${targetUrl.replace(/"/g, "&quot;")}" width="1280" height="720" frameborder="0" allowfullscreen></iframe></body></html>`;
-  await send("Page.addScriptToEvaluateOnNewDocument", {
-    source: 'Object.defineProperty(navigator, "webdriver", { get: () => undefined });'
-  });
+    await new Promise((res, rej) => {
+      ws.addEventListener("open", res, { once: true });
+      ws.addEventListener("error", () => rej(new Error("CDP ws open error")), { once: true });
+    });
 
-  let foundUrl = "";
-  let totalSize = 0;
-  let swSid = undefined;
+    const send = (method, params = {}, sessionId = undefined, timeoutMs = 45000) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`CDP timeout: ${method}`));
+        }, timeoutMs);
+        pending.set(id, { resolve, reject, timer });
+        const payload = { id, method, params };
+        if (sessionId) payload.sessionId = sessionId;
+        ws.send(JSON.stringify(payload));
+      });
 
-  ws.addEventListener("message", async (ev) => {
-    const m = JSON.parse(ev.data);
-    if (m.method === "Fetch.requestPaused") {
-      try {
-        await send("Fetch.fulfillRequest", {
-          requestId: m.params.requestId,
-          responseCode: 200,
-          responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
-          body: Buffer.from(embedHtml).toString("base64"),
-        });
-      } catch {}
-      return;
-    }
-    if (m.method === "Target.attachedToTarget") {
-      const sid = m.params.sessionId;
-      const ti = m.params.targetInfo || {};
-      try {
-        if (ti.type === "service_worker") {
-          if (/abyss|sw\.import/i.test(ti.url || "")) swSid = sid;
-          await send("Runtime.evaluate", {
-            expression: `(() => {
-              const orig = self.addEventListener.bind(self);
-              self.addEventListener = function(type, fn, opts) {
-                if (type === "fetch") {
-                  const origFn = fn;
-                  self.__fetchHandler = origFn;
-                  fn = function(ev) {
-                    if (ev && ev.request && /storage\\.googleapis\\.com.*\\.mp4/i.test(ev.request.url)) {
-                      self.__lastVideoReq = {
-                        url: ev.request.url,
-                        method: ev.request.method,
-                        mode: ev.request.mode,
-                        destination: ev.request.destination,
-                        referrer: ev.request.referrer,
-                        credentials: ev.request.credentials,
-                        headers: Object.fromEntries(ev.request.headers.entries()),
-                        clientId: ev.clientId,
-                      };
-                    }
-                    return origFn.call(this, ev);
-                  };
-                }
-                return orig(type, fn, opts);
-              };
-            })()`
-          }, sid);
+    await send("Page.enable");
+    await send("Network.enable");
+    await send("Fetch.enable", {
+      patterns: [{ urlPattern: "https://clbphimxua.com/__telehub_embed__" }],
+    });
+    await send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+
+    const embedHtml = `<!doctype html><html><body style="margin:0;background:#000"><iframe src="${targetUrl}" width="1280" height="720" frameborder="0" allowfullscreen></iframe></body></html>`;
+    const iframeSids = [];
+    let swSid = null;
+
+    listeners.push(async (msg) => {
+      if (msg.method === "Fetch.requestPaused") {
+        try {
+          await send("Fetch.fulfillRequest", {
+            requestId: msg.params.requestId,
+            responseCode: 200,
+            responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+            body: Buffer.from(embedHtml).toString("base64"),
+          });
+        } catch {}
+        return;
+      }
+      if (msg.method === "Target.attachedToTarget") {
+        const sid = msg.params.sessionId;
+        const ti = msg.params.targetInfo || {};
+        if (ti.type === "iframe") iframeSids.push(sid);
+        if (ti.type === "service_worker" && /abyss|sw\.import/i.test(ti.url || "")) {
+          swSid = sid;
+          try {
+            await send("Runtime.evaluate", {
+              expression: `(() => {
+                const origAdd = self.addEventListener.bind(self);
+                self.__origFetchHandler = null;
+                self.__lastClientId = "";
+                self.__lastVideoUrl = "";
+                self.addEventListener = function(type, listener, opts) {
+                  if (type === "fetch" && !self.__origFetchHandler) {
+                    self.__origFetchHandler = listener;
+                    const wrapped = function(event) {
+                      if (event && event.clientId) self.__lastClientId = event.clientId;
+                      const u = event && event.request && event.request.url || "";
+                      if (/storage\.googleapis\.com|mediastorage|\.mp4/i.test(u)) {
+                        self.__lastVideoUrl = u;
+                      }
+                      return listener.call(this, event);
+                    };
+                    return origAdd(type, wrapped, opts);
+                  }
+                  return origAdd(type, listener, opts);
+                };
+              })()`,
+            }, sid);
+          } catch {}
         }
-        await send("Network.enable", {}, sid);
-        await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sid);
-        await send("Runtime.runIfWaitingForDebugger", {}, sid);
-      } catch {}
-    }
-    if (m.method === "Network.responseReceived" && !foundUrl) {
-      const r = m.params.response || {};
-      const ct = String(r.mimeType || "").toLowerCase();
-      if ((ct.includes("video/mp4") || /storage\.googleapis\.com.*\.mp4/i.test(r.url || "")) && r.status >= 200 && r.status < 300) {
-        foundUrl = r.url;
-        const cr = r.headers["content-range"] || r.headers["Content-Range"] || "";
-        const mm = cr.match(/\/(\d+)$/);
-        if (mm) totalSize = parseInt(mm[1], 10);
+        try {
+          await send("Target.setAutoAttach", {
+            autoAttach: true,
+            waitForDebuggerOnStart: true,
+            flatten: true,
+          }, sid);
+          await send("Runtime.runIfWaitingForDebugger", {}, sid);
+        } catch {}
+      }
+    });
+
+    await send("Page.navigate", { url: "https://clbphimxua.com/__telehub_embed__" });
+    await new Promise((r) => setTimeout(r, 4500));
+
+    // Click center to initialize player & Service Worker
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 640, y: 360, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 640, y: 360, button: "left", clickCount: 1 });
+
+    // Poll iframe for videojs + settingsMenu().levels(), then switch to HIGHEST quality
+    let picked = null;
+    for (let attempt = 0; attempt < 20 && !picked; attempt++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      for (const sid of iframeSids) {
+        const r = await send("Runtime.evaluate", {
+          awaitPromise: true,
+          returnByValue: true,
+          expression: `(async () => {
+            if (!window.videojs) return null;
+            const players = window.videojs.getAllPlayers();
+            if (!players || !players.length) return null;
+            const p = players[0];
+            const sm = p.settingsMenu && p.settingsMenu();
+            if (!sm) return null;
+            const lvls = (typeof sm.levels === "function" ? sm.levels() : sm.levels) || [];
+            if (!lvls.length) return null;
+            const want = ${JSON.stringify(preferredLabel || "")};
+            const score = (x) => {
+              const h = Number(x && x.height) || 0;
+              if (h > 0) return h;
+              const m = String((x && (x.label || x.name)) || x || "").match(/(\\d{3,4})/);
+              return m ? parseInt(m[1], 10) : 0;
+            };
+            const hasReady = lvls.some((x) => x && x.ready !== false);
+            let bestIdx = -1, bestScore = -1, bestItem = null;
+            lvls.forEach((x, i) => {
+              if (hasReady && x && x.ready === false) return;
+              if (want && String(x && x.label || "") === want) {
+                bestIdx = i; bestScore = 99999; bestItem = x; return;
+              }
+              const sc = score(x);
+              if (sc > bestScore) { bestScore = sc; bestIdx = i; bestItem = x; }
+            });
+            if (bestIdx >= 0) {
+              if (typeof sm.pickLevel === "function") sm.pickLevel(bestIdx);
+              else if (typeof sm.setQuality === "function") sm.setQuality(bestItem.label || bestIdx);
+            }
+            let src = "";
+            for (let i = 0; i < 32; i++) {
+              await new Promise((r) => setTimeout(r, 250));
+              const q = typeof sm.quality === "function" ? sm.quality() : sm.quality;
+              src = (q && q.src) || (p.currentSrc && p.currentSrc()) || "";
+              if (bestItem && bestItem.label && src.includes("/" + bestItem.label + "/")) break;
+            }
+            try { p.pause(); } catch {}
+            return {
+              levels: lvls.map((l) => l.label || String(l.height || "")),
+              label: (bestItem && bestItem.label) || "",
+              height: bestScore === 99999 ? score(bestItem) : bestScore,
+              src,
+            };
+          })()`,
+        }, sid, 25000).catch(() => null);
+        if (r && r.result && r.result.value && r.result.value.src) {
+          picked = r.result.value;
+          break;
+        }
+      }
+      if (attempt === 6 && !picked) {
+        // Second click in case first click hit overlay/ad
+        await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 640, y: 360, button: "left", clickCount: 1 }).catch(() => {});
+        await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 640, y: 360, button: "left", clickCount: 1 }).catch(() => {});
       }
     }
-  });
 
-  await send("Page.navigate", { url: "https://clbphimxua.com/__telehub_embed__" });
-  for (let attempt = 0; attempt < 15 && (!foundUrl || !swSid || !totalSize); attempt++) {
-    await new Promise((r) => setTimeout(r, 2000));
-    if (attempt === 2 || attempt === 5 || attempt === 8 || attempt === 11) {
-      await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 640, y: 360, button: "left", clickCount: 1 }).catch(() => {});
-      await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 640, y: 360, button: "left", clickCount: 1 }).catch(() => {});
+    if (!swSid) throw new Error("Abyss Service Worker not attached");
+
+    let streamUrl = picked && picked.src ? picked.src : "";
+    if (!streamUrl) {
+      const fb = await send("Runtime.evaluate", { returnByValue: true, expression: "self.__lastVideoUrl || ''" }, swSid, 10000);
+      streamUrl = (fb && fb.result && fb.result.value) || "";
     }
+    if (!streamUrl) throw new Error("Failed to capture Abyss video stream URL");
+
+    // Probe bytes=0-1 through Service Worker to confirm 206 + exact totalSize
+    const probeRes = await send("Runtime.evaluate", {
+      awaitPromise: true,
+      returnByValue: true,
+      expression: `(async () => {
+        if (!self.__origFetchHandler) return { ok: false, err: "no SW fetch handler" };
+        let rp = null;
+        const req = new Request(${JSON.stringify(streamUrl)}, { headers: { Range: "bytes=0-1" } });
+        self.__origFetchHandler({
+          request: req,
+          clientId: self.__lastClientId || "",
+          respondWith: (p) => { rp = Promise.resolve(p); },
+          waitUntil: () => {},
+        });
+        const resp = await Promise.race([
+          rp,
+          new Promise((_, rej) => setTimeout(() => rej(new Error("SW probe timeout")), 20000)),
+        ]);
+        if (!resp || (resp.status !== 200 && resp.status !== 206)) {
+          return { ok: false, err: "HTTP " + (resp && resp.status) };
+        }
+        const cr = resp.headers.get("content-range") || "";
+        const cl = resp.headers.get("content-length") || "";
+        try { if (resp.body) resp.body.cancel(); } catch {}
+        return { ok: true, status: resp.status, cr, cl };
+      })()`,
+    }, swSid, 25000);
+
+    const pv = probeRes && probeRes.result && probeRes.result.value;
+    if (!pv || !pv.ok) throw new Error("SW probe failed: " + JSON.stringify(pv));
+
+    let totalSize = 0;
+    const crMatch = String(pv.cr || "").match(/\/(\d+)$/);
+    if (crMatch) totalSize = parseInt(crMatch[1], 10);
+    if (!totalSize) {
+      const hashMatch = streamUrl.match(/#mp4\/chunk\/\d+\/(\d+)\//);
+      if (hashMatch) totalSize = parseInt(hashMatch[1], 10);
+    }
+    if (!totalSize) totalSize = parseInt(pv.cl || "0", 10);
+    if (!totalSize) throw new Error("Could not determine total MP4 size");
+
+    return {
+      swSid,
+      send,
+      cleanup,
+      streamUrl,
+      totalSize,
+      label: (picked && picked.label) || "unknown",
+      levels: (picked && picked.levels) || [],
+    };
+  } catch (err) {
+    cleanup();
+    throw err;
   }
-  if (!foundUrl || !swSid || !totalSize) {
-    closeSession();
-    throw new Error(`Failed to capture player stream (url=${!!foundUrl}, sw=${!!swSid}, size=${totalSize})`);
-  }
-  return { send, swSid, totalSize, closeSession };
 }
 
 (async () => {
-  const fd = fs.openSync(outFile, "w");
-  const CHUNK = 2 * 1024 * 1024;
+  const CHUNK = 2 * 1024 * 1024; // 2 MiB matches Abyss native chunk alignment
+  const MAX_SESSIONS = 20;
   let offset = 0;
   let totalSize = 0;
-  let lastLogPct = -10;
-  let sess = null;
+  let chosenLabel = "";
   let sessionCount = 0;
-  let sessionBytes = 0;
-  const MAX_SESSIONS = 12;
-  const ROTATE_BYTES = 64 * 1024 * 1024; // Rotate Chrome session every 64 MiB to stay ahead of Abyss ~80 MiB throttle
+  let sess = null;
+  let fd = null;
 
   try {
+    fd = fs.openSync(outPath, "w");
     while (totalSize === 0 || offset < totalSize) {
       if (!sess) {
         sessionCount++;
         if (sessionCount > MAX_SESSIONS) {
-          throw new Error(`Exceeded ${MAX_SESSIONS} Chrome resume sessions at offset ${offset}`);
+          throw new Error(`Exceeded max ${MAX_SESSIONS} Chrome/SW sessions at ${offset}/${totalSize}`);
         }
         if (sessionCount > 1) {
-          console.log(`[abyss] Refreshing Chrome/SW session #${sessionCount} — resuming from ${(offset / 1048576).toFixed(1)} MiB...`);
+          console.log(`[abyss] Refreshing Chrome/SW session #${sessionCount} — resuming ${chosenLabel} from ${(offset / 1048576).toFixed(1)} MiB...`);
         }
-        sess = await startAbyssSession(sessionCount);
-        sessionBytes = 0;
+        sess = await startAbyssSession(sessionCount, chosenLabel);
         if (!totalSize) {
           totalSize = sess.totalSize;
-          fs.writeFileSync(sizeFile, String(totalSize));
-          console.log(`[abyss] Captured stream (${(totalSize / 1048576).toFixed(1)} MiB) — streaming decrypted chunks...`);
+          chosenLabel = sess.label;
+          if (sizePath) { try { fs.writeFileSync(sizePath, String(totalSize)); } catch {} }
+          console.log(`[abyss] Levels: [${(sess.levels || []).join(", ")}] -> Selected HIGHEST: ${chosenLabel} (${(totalSize / 1048576).toFixed(1)} MiB) — streaming decrypted chunks...`);
+        } else if (sess.totalSize !== totalSize) {
+          throw new Error(`Resumed stream size mismatch: expected ${totalSize}, got ${sess.totalSize}`);
         }
       }
 
       const end = Math.min(offset + CHUNK - 1, totalSize - 1);
-      let chunkBuf = null;
-      for (let retry = 0; retry < 2; retry++) {
+      let gotBytes = 0;
+
+      for (let retry = 0; retry < 3; retry++) {
         try {
           const res = await sess.send("Runtime.evaluate", {
             awaitPromise: true,
             returnByValue: true,
             expression: `(async () => {
-              const info = self.__lastVideoReq;
-              if (!info || !self.__fetchHandler) return { ok: false, err: "missing handler" };
-              const hdrs = new Headers({ ...info.headers, range: "bytes=${offset}-${end}" });
-              const fakeReq = { ...info, headers: hdrs };
-              let p = null;
-              self.__fetchHandler({
-                isTrusted: true,
-                request: fakeReq,
-                clientId: info.clientId,
-                respondWith: (prom) => { p = prom; },
+              let rp = null;
+              const req = new Request(${JSON.stringify(sess.streamUrl)}, {
+                headers: { Range: "bytes=${offset}-${end}" }
+              });
+              self.__origFetchHandler({
+                request: req,
+                clientId: self.__lastClientId || "",
+                respondWith: (p) => { rp = Promise.resolve(p); },
                 waitUntil: () => {},
               });
-              if (!p) return { ok: false, err: "no respondWith" };
               const resp = await Promise.race([
-                p,
-                new Promise((_, rej) => setTimeout(() => rej(new Error("SW fetch timeout")), 25000))
+                rp,
+                new Promise((_, rej) => setTimeout(() => rej(new Error("SW header timeout")), 25000)),
               ]);
-              if (resp.status !== 206 && resp.status !== 200) return { ok: false, err: "HTTP " + resp.status };
+              if (!resp || (resp.status !== 200 && resp.status !== 206)) {
+                return { ok: false, err: "HTTP " + (resp && resp.status) };
+              }
               const reader = resp.body.getReader();
               const parts = [];
               let total = 0;
@@ -294,7 +426,7 @@ async function startAbyssSession(sessionNum) {
               while (Date.now() < deadline) {
                 const step = await Promise.race([
                   reader.read(),
-                  new Promise((res) => setTimeout(() => res({ __idle: true }), 15000))
+                  new Promise((r) => setTimeout(() => r({ __idle: true }), 15000)),
                 ]);
                 if (step.__idle) {
                   try { reader.cancel(); } catch {}
@@ -315,48 +447,46 @@ async function startAbyssSession(sessionNum) {
                 bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768));
               }
               return { ok: true, b64: btoa(bin), got: total };
-            })()`
+            })()`,
           }, sess.swSid, 55000);
+
           const val = res && res.result && res.result.value;
           if (val && val.ok && val.b64) {
-            chunkBuf = Buffer.from(val.b64, "base64");
+            const buf = Buffer.from(val.b64, "base64");
+            fs.writeSync(fd, buf, 0, buf.length, offset);
+            gotBytes = buf.length;
             break;
           }
           console.error(`[abyss] chunk ${offset}-${end} retry ${retry + 1}:`, JSON.stringify(val || res));
         } catch (err) {
           console.error(`[abyss] chunk ${offset}-${end} retry ${retry + 1} err:`, err.message);
         }
-        await new Promise((r) => setTimeout(r, 1000));
+        await new Promise((r) => setTimeout(r, 1500 * (retry + 1)));
       }
 
-      if (!chunkBuf || !chunkBuf.length) {
-        // Service Worker died or CDN token expired — close and auto-resume from exact byte offset!
-        sess.closeSession();
+      if (gotBytes === 0) {
+        try { sess.cleanup(); } catch {}
         sess = null;
-        await new Promise((r) => setTimeout(r, 1500));
+        await new Promise((r) => setTimeout(r, 2000));
         continue;
       }
 
-      fs.writeSync(fd, chunkBuf);
-      offset += chunkBuf.length;
-      sessionBytes += chunkBuf.length;
-      const pct = Math.floor((offset * 100) / totalSize);
-      if (pct >= lastLogPct + 10 || offset >= totalSize) {
-        lastLogPct = pct;
+      const prevPct = Math.floor((offset / totalSize) * 20);
+      offset += gotBytes;
+      const curPct = Math.floor((offset / totalSize) * 20);
+      if (curPct > prevPct || offset >= totalSize) {
+        const pct = Math.min(100, Math.round((offset / totalSize) * 100));
         console.log(`[abyss] Downloaded ${(offset / 1048576).toFixed(1)} / ${(totalSize / 1048576).toFixed(1)} MiB (${pct}%)`);
       }
-
     }
-
-    console.log(`[abyss] Complete! Written ${offset} bytes across ${sessionCount} session(s)`);
+    console.log(`[abyss] Complete! Written ${offset} bytes (${chosenLabel}) across ${sessionCount} session(s)`);
   } catch (err) {
-    console.error(`[abyss] Aborting:`, err.message || err);
-    if (sess) sess.closeSession();
-    try { fs.closeSync(fd); } catch {}
-    process.exit(3);
+    console.error("[abyss] Aborting:", err.message || err);
+    process.exitCode = 3;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+    if (sess) { try { sess.cleanup(); } catch {} }
   }
-  if (sess) sess.closeSession();
-  try { fs.closeSync(fd); } catch {}
 })();
 ABYSS_EOF
   PREFETCHED=1
