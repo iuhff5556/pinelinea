@@ -784,7 +784,7 @@ def refresh_playlist_urls():
         segs.append(absu(ln))
     return {f"{i:08d}": u for i, u in enumerate(segs)}
 
-workers = 6 if is_movy else 10
+workers = 6 if is_movy else 18
 
 def run_pass(todo, w):
     with state_lock:
@@ -967,7 +967,7 @@ def dl(entry):
             return None
         time.sleep(2 + random.random() * 2)
     return f"audio seg {idx} failed"
-errs = [e for e in ThreadPoolExecutor(max_workers=10).map(dl, entries) if e]
+errs = [e for e in ThreadPoolExecutor(max_workers=16).map(dl, entries) if e]
 if errs:
     print(f"[hls-audio] {len(errs)} segments failed", flush=True)
     sys.exit(1)
@@ -1012,6 +1012,11 @@ else
     cl_headers+=(-H "${header_args[i+1]}")
   done
   curl "${cl_headers[@]}" "$URL" 2>/dev/null | grep -i '^content-length:' | tail -1 | tr -dc '0-9' > "$WORK/expected_size" || true
+  if ! command -v aria2c >/dev/null 2>&1; then
+    echo "[leech] direct download detected — installing aria2 on demand..."
+    sudo apt-get install -y -qq --no-install-recommends aria2 >/dev/null 2>&1 || \
+      { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends aria2 >/dev/null 2>&1; } || true
+  fi
   aria_args=(aria2c -x 16 -s 16 -k 8M --max-tries=5 --retry-wait=3
     --file-allocation=none --console-log-level=warn --summary-interval=30
     -d "$WORK" -o raw.bin)
