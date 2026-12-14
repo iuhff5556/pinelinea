@@ -44,55 +44,74 @@ if [[ -n "${PROGRESS_URL:-}" && -n "${JOB_ID:-}" ]]; then
 fi
 
 
-# Resolve AbyssCDN (abysscdn.com/?v=...) to its signed storage.googleapis.com MP4 via headless Chrome CDP
+PREFETCHED=0
+# Download AbyssCDN (abysscdn.com/?v=...) decrypted MP4 directly via Chrome CDP + Service Worker replay
 if [[ "$URL" == *"abysscdn.com"* ]]; then
-  echo "[leech] AbyssCDN detected ($URL) — resolving direct MP4 via headless Chrome..."
+  echo "[leech] AbyssCDN detected ($URL) — downloading decrypted MP4 via headless Chrome CDP..."
   CHROME_BIN=$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)
   if [[ -z "$CHROME_BIN" ]]; then
     echo "[leech] ERROR: google-chrome not found on runner for AbyssCDN" >&2
     exit 1
   fi
-  ABYSS_MP4=$(node --experimental-websocket - "$URL" "$CHROME_BIN" <<'ABYSS_EOF'
-const http = require("http");
+  node --experimental-websocket - "$URL" "$CHROME_BIN" "$WORK/raw.bin" "$WORK/expected_size" <<'ABYSS_EOF'
+const fs = require("fs");
 const { spawn } = require("child_process");
 const targetUrl = process.argv[2];
 const chromeBin = process.argv[3];
+const outFile = process.argv[4];
+const sizeFile = process.argv[5];
 
 (async () => {
-  const srv = http.createServer((req, res) => {
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    res.end(`<style>*{margin:0;padding:0;background:#000}</style><iframe width="100%" height="100%" src="${targetUrl}" frameborder="0" allowfullscreen></iframe>`);
-  });
-  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  const port = srv.address().port;
-
+  const fd = fs.openSync(outFile, "w");
+  const profDir = `/tmp/abyss_chrome_${Date.now()}`;
+  const dbgPort = 9222 + (process.pid % 500);
   const chrome = spawn(chromeBin, [
     "--headless=new",
     "--no-sandbox",
     "--disable-gpu",
     "--disable-dev-shm-usage",
-    "--remote-debugging-port=9222",
+    "--disable-blink-features=AutomationControlled",
+    "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    `--remote-debugging-port=${dbgPort}`,
     "--window-size=1280,720",
+    `--user-data-dir=${profDir}`,
     "about:blank",
   ], { stdio: "ignore" });
 
+  const cleanup = () => {
+    try { fs.closeSync(fd); } catch {}
+    try { chrome.kill("SIGKILL"); } catch {}
+    try { fs.rmSync(profDir, { recursive: true, force: true }); } catch {}
+  };
+
   let tab = null;
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 500));
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 300));
     try {
-      const r = await fetch(`http://127.0.0.1:9222/json/new?http://127.0.0.1:${port}/`, { method: "PUT" });
-      if (r.ok) { tab = await r.json(); break; }
+      const r = await fetch(`http://127.0.0.1:${dbgPort}/json/list`);
+      const arr = await r.json();
+      tab = arr.find((t) => t.type === "page");
+      if (tab) break;
     } catch {}
   }
-  if (!tab) { chrome.kill("SIGKILL"); srv.close(); process.exit(1); }
+  if (!tab) { console.error("[abyss] Chrome tab failed to start"); cleanup(); process.exit(1); }
 
   const ws = new WebSocket(tab.webSocketDebuggerUrl);
   let id = 1;
-  const send = (method, params = {}, sessionId = undefined) => new Promise((resolve) => {
+  const send = (method, params = {}, sessionId = undefined) => new Promise((resolve, reject) => {
     const mid = id++;
+    const timer = setTimeout(() => {
+      ws.removeEventListener("message", fn);
+      reject(new Error(`CDP timeout: ${method}`));
+    }, 60000);
     const fn = (ev) => {
       const m = JSON.parse(ev.data);
-      if (m.id === mid) { ws.removeEventListener("message", fn); resolve(m.result); }
+      if (m.id === mid) {
+        clearTimeout(timer);
+        ws.removeEventListener("message", fn);
+        if (m.error) reject(new Error(m.error.message || JSON.stringify(m.error)));
+        else resolve(m.result);
+      }
     };
     ws.addEventListener("message", fn);
     const msg = { id: mid, method, params };
@@ -101,48 +120,157 @@ const chromeBin = process.argv[3];
   });
 
   await new Promise((r) => ws.addEventListener("open", r));
-  await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+  await send("Page.enable");
+  await send("Network.enable");
+  await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: 'Object.defineProperty(navigator, "webdriver", { get: () => undefined });'
+  });
 
   let foundUrl = "";
-  ws.addEventListener("message", (ev) => {
+  let totalSize = 0;
+  let swSid = undefined;
+
+  ws.addEventListener("message", async (ev) => {
     const m = JSON.parse(ev.data);
     if (m.method === "Target.attachedToTarget") {
       const sid = m.params.sessionId;
-      send("Network.enable", {}, sid);
-      send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sid);
+      const ti = m.params.targetInfo || {};
+      try {
+        if (ti.type === "service_worker") {
+          if ((ti.url || "").includes("abyssplayer")) swSid = sid;
+          await send("Runtime.evaluate", {
+            expression: `(() => {
+              const orig = self.addEventListener.bind(self);
+              self.addEventListener = function(type, fn, opts) {
+                if (type === "fetch") {
+                  const origFn = fn;
+                  self.__fetchHandler = origFn;
+                  fn = function(ev) {
+                    if (ev && ev.request && /storage\.googleapis\.com.*\.mp4/i.test(ev.request.url)) {
+                      self.__lastVideoReq = {
+                        url: ev.request.url,
+                        method: ev.request.method,
+                        mode: ev.request.mode,
+                        destination: ev.request.destination,
+                        referrer: ev.request.referrer,
+                        credentials: ev.request.credentials,
+                        headers: Object.fromEntries(ev.request.headers.entries()),
+                        clientId: ev.clientId,
+                      };
+                    }
+                    return origFn.call(this, ev);
+                  };
+                }
+                return orig(type, fn, opts);
+              };
+            })()`
+          }, sid);
+        }
+        await send("Network.enable", {}, sid);
+        await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sid);
+        await send("Runtime.runIfWaitingForDebugger", {}, sid);
+      } catch {}
     }
     if (m.method === "Network.responseReceived" && !foundUrl) {
       const r = m.params.response || {};
       const ct = String(r.mimeType || "").toLowerCase();
       if ((ct.includes("video/mp4") || /storage\.googleapis\.com.*\.mp4/i.test(r.url || "")) && r.status >= 200 && r.status < 300) {
         foundUrl = r.url;
+        const cr = r.headers["content-range"] || r.headers["Content-Range"] || "";
+        const mm = cr.match(/\/(\d+)$/);
+        if (mm) totalSize = parseInt(mm[1], 10);
       }
     }
   });
 
-  for (let attempt = 0; attempt < 12 && !foundUrl; attempt++) {
-    await new Promise((r) => setTimeout(r, 2500));
-    if (attempt === 1 || attempt === 3 || attempt === 5) {
-      await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 640, y: 360, button: "left", clickCount: 1 });
-      await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 640, y: 360, button: "left", clickCount: 1 });
+  await send("Page.navigate", { url: targetUrl, referrer: "https://clbphimxua.com/" });
+  for (let attempt = 0; attempt < 14 && (!foundUrl || !swSid); attempt++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    if (attempt === 2 || attempt === 5 || attempt === 8 || attempt === 11) {
+      await send("Input.dispatchMouseEvent", { type: "mousePressed", x: 640, y: 360, button: "left", clickCount: 1 }).catch(() => {});
+      await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: 640, y: 360, button: "left", clickCount: 1 }).catch(() => {});
+    }
+  }
+  if (!foundUrl || !swSid || !totalSize) {
+    console.error(`[abyss] Failed to capture player stream (url=${!!foundUrl}, sw=${!!swSid}, size=${totalSize})`);
+    try { ws.close(); } catch {}
+    cleanup();
+    process.exit(2);
+  }
+
+  fs.writeFileSync(sizeFile, String(totalSize));
+  console.log(`[abyss] Captured stream (${(totalSize / 1048576).toFixed(1)} MiB) — streaming decrypted chunks...`);
+
+  const CHUNK = 2 * 1024 * 1024;
+  let offset = 0;
+  let bytesWritten = 0;
+  let lastLogPct = -10;
+  while (offset < totalSize) {
+    const end = Math.min(offset + CHUNK - 1, totalSize - 1);
+    let chunkBuf = null;
+    for (let retry = 0; retry < 4; retry++) {
+      try {
+        const res = await send("Runtime.evaluate", {
+          awaitPromise: true,
+          returnByValue: true,
+          expression: `(async () => {
+            const info = self.__lastVideoReq;
+            if (!info || !self.__fetchHandler) return { ok: false, err: "missing handler" };
+            const hdrs = new Headers({ ...info.headers, range: "bytes=${offset}-${end}" });
+            const fakeReq = { ...info, headers: hdrs };
+            let p = null;
+            self.__fetchHandler({
+              isTrusted: true,
+              request: fakeReq,
+              clientId: info.clientId,
+              respondWith: (prom) => { p = prom; },
+              waitUntil: () => {},
+            });
+            if (!p) return { ok: false, err: "no respondWith" };
+            const resp = await p;
+            if (resp.status !== 206 && resp.status !== 200) return { ok: false, err: "HTTP " + resp.status };
+            const u8 = new Uint8Array(await resp.arrayBuffer());
+            let bin = "";
+            for (let i = 0; i < u8.length; i += 32768) {
+              bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768));
+            }
+            return { ok: true, b64: btoa(bin) };
+          })()`
+        }, swSid);
+        const val = res && res.result && res.result.value;
+        if (val && val.ok && val.b64) {
+          chunkBuf = Buffer.from(val.b64, "base64");
+          break;
+        }
+        console.error(`[abyss] chunk ${offset}-${end} retry ${retry + 1}:`, JSON.stringify(val || res));
+      } catch (err) {
+        console.error(`[abyss] chunk ${offset}-${end} retry ${retry + 1} err:`, err.message);
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    if (!chunkBuf || !chunkBuf.length) {
+      console.error(`[abyss] Aborting: chunk ${offset}-${end} failed after retries`);
+      try { ws.close(); } catch {}
+      cleanup();
+      process.exit(3);
+    }
+    fs.writeSync(fd, chunkBuf);
+    bytesWritten += chunkBuf.length;
+    offset += chunkBuf.length;
+    const pct = Math.floor((offset * 100) / totalSize);
+    if (pct >= lastLogPct + 10 || offset >= totalSize) {
+      lastLogPct = pct;
+      console.log(`[abyss] Downloaded ${(offset / 1048576).toFixed(1)} / ${(totalSize / 1048576).toFixed(1)} MiB (${pct}%)`);
     }
   }
 
+  console.log(`[abyss] Complete! Written ${bytesWritten} bytes`);
   try { ws.close(); } catch {}
-  try { chrome.kill("SIGKILL"); } catch {}
-  srv.close();
-  if (!foundUrl) process.exit(2);
-  process.stdout.write(foundUrl);
+  cleanup();
 })();
 ABYSS_EOF
-  ) || true
-  if [[ -z "$ABYSS_MP4" ]]; then
-    echo "[leech] ERROR: Failed to extract direct MP4 from AbyssCDN" >&2
-    exit 1
-  fi
-  echo "[leech] Resolved AbyssCDN MP4 (${#ABYSS_MP4} chars)"
-  URL="$ABYSS_MP4"
-  HEADERS_JSON='{"Referer":"https://abysscdn.com/"}'
+  PREFETCHED=1
 fi
 
 header_args=()
@@ -160,7 +288,9 @@ lower_url="${URL%%\?*}"
 lower_url="${lower_url,,}"
 
 IS_HLS=0
-if [[ "$lower_url" == *.m3u8 || "$lower_url" == *.m3u ]]; then
+if [[ "$PREFETCHED" == "1" ]]; then
+  IS_HLS=0
+elif [[ "$lower_url" == *.m3u8 || "$lower_url" == *.m3u ]]; then
   IS_HLS=1
 elif [[ "$lower_url" != *.mp4 && "$lower_url" != *.mkv && "$lower_url" != *.avi && "$lower_url" != *.mov && "$lower_url" != *.ts && "$lower_url" != *.webm ]]; then
   # unknown extension: probe content for HLS playlist signature
@@ -498,6 +628,9 @@ PYAD
   fi
   rm -rf "$SEGDIR"
 else
+  if [[ "$PREFETCHED" == "1" ]]; then
+    echo "[leech] using prefetched raw.bin ($(stat -c%s "$WORK/raw.bin" 2>/dev/null || echo 0) bytes)"
+  else
   echo "[leech] direct download"
   cl_headers=(-sI -L --max-time 15 -A "$BROWSER_UA")
   for ((i=0; i<${#header_args[@]}; i+=2)); do
@@ -515,6 +648,7 @@ else
     ffmpeg -hide_banner -loglevel warning -y -i "$URL" -map 0 -c copy -movflags +faststart "$WORK/video.mp4" || \
       ffmpeg -hide_banner -loglevel warning -y -i "$URL" -map 0 -c copy -c:s mov_text -movflags +faststart "$WORK/video.mp4"
   }
+  fi
   if [[ -f "$WORK/raw.bin" && ! -f "$WORK/video.mp4" && ! -f "$WORK/video.mkv" ]]; then
     fmt=$(ffprobe -v error -show_entries format=format_name -of default=nw=1:nk=1 "$WORK/raw.bin" 2>/dev/null || echo "")
     echo "[leech] probe format: $fmt"
