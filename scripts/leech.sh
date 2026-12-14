@@ -20,20 +20,23 @@ find "$WORK" "$PARTS" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || t
 # background progress reporter: maps download progress into 10-66%
 if [[ -n "${PROGRESS_URL:-}" && -n "${JOB_ID:-}" ]]; then
   (
+    LAST_CUR=-1
     while sleep 20; do
       frac=""
+      cur_val=0
       if [[ -f "$WORK/expected_size" ]]; then
         exp=$(cat "$WORK/expected_size" 2>/dev/null || echo 0)
         cur=0
         [[ -f "$WORK/raw.bin" ]] && cur=$(stat -c%s "$WORK/raw.bin" 2>/dev/null || echo 0)
-        if (( exp > 0 && cur > 0 )); then frac=$(python3 -c "print(min(0.99, $cur/$exp))"); fi
+        if (( exp > 0 && cur > 0 )); then cur_val=$cur; frac=$(python3 -c "print(min(0.99, $cur/$exp))"); fi
       fi
       if [[ -z "$frac" && -f "$WORK/expected_segs" && -d "$WORK/segs" ]]; then
         exp=$(cat "$WORK/expected_segs" 2>/dev/null || echo 0)
         cur=$(ls "$WORK/segs" 2>/dev/null | wc -l)
-        if (( exp > 0 && cur > 0 )); then frac=$(python3 -c "print(min(0.99, $cur/$exp))"); fi
+        if (( exp > 0 && cur > 0 )); then cur_val=$cur; frac=$(python3 -c "print(min(0.99, $cur/$exp))"); fi
       fi
-      if [[ -n "$frac" ]]; then
+      if [[ -n "$frac" && "$cur_val" != "$LAST_CUR" ]]; then
+        LAST_CUR="$cur_val"
         pct=$(python3 -c "print(int(10 + 40*$frac))")
         python3 scripts/progress.py "$pct" downloading || true
       fi
@@ -631,49 +634,70 @@ try:
 except Exception:
     pass
 
+state_lock = threading.Lock()
 rate_limit_until = [0.0]
-rl_lock = threading.Lock()
+consec_fail = [0]
+last_ok_ts = [time.time()]
+circuit_open = [False]
+MAX_CONSEC_FAIL = 10
+STALL_TIMEOUT_SEC = 180
 
-def note_failure():
-    with rl_lock:
-        rate_limit_until[0] = time.time() + 12
+def note_ok():
+    with state_lock:
+        consec_fail[0] = 0
+        last_ok_ts[0] = time.time()
+
+def note_failure(is_rate_limit=False):
+    with state_lock:
+        consec_fail[0] += 1
+        if is_rate_limit:
+            rate_limit_until[0] = max(rate_limit_until[0], time.time() + 5)
+        if consec_fail[0] >= MAX_CONSEC_FAIL or (time.time() - last_ok_ts[0]) > STALL_TIMEOUT_SEC:
+            circuit_open[0] = True
 
 def wait_gate():
     while True:
-        with rl_lock:
+        with state_lock:
+            if circuit_open[0]:
+                return False
             remaining = rate_limit_until[0] - time.time()
         if remaining <= 0:
-            return
-        time.sleep(min(remaining, 5) + random.random())
+            return True
+        time.sleep(min(remaining, 3) + random.random() * 0.5)
 
-def dl(entry, retries=6):
+def dl(entry, retries=3, respect_circuit=True):
     idx, url = entry
     out = f"{segdir}/seg_{idx}"
-    cmd = ["curl", "-sS", "--fail", "--connect-timeout", "15", "--max-time", "45",
-           "--retry", "2", "--retry-delay", "2", "--retry-all-errors",
+    if os.path.exists(out) and os.path.getsize(out) > 0:
+        return None
+    cmd = ["curl", "-sS", "--fail", "--connect-timeout", "12", "--max-time", "30",
+           "--retry", "1", "--retry-delay", "1",
            "-A", ua] + extra + ["-o", out, url]
     last_err = ""
     for attempt in range(retries):
-        wait_gate()
+        if respect_circuit and not wait_gate():
+            return (idx, "circuit_open")
         r = subprocess.run(cmd, capture_output=True)
         if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+            note_ok()
             return None
         last_err = r.stderr.decode("utf-8", "ignore")
-        if " 403" in last_err or " 502" in last_err or " 429" in last_err:
-            note_failure()
-            time.sleep(6 + random.random() * 8)
-        else:
-            time.sleep(2)
+        is_rl = (" 403" in last_err or " 502" in last_err or " 429" in last_err)
+        if respect_circuit:
+            note_failure(is_rl)
+            if circuit_open[0]:
+                return (idx, f"circuit_open ({last_err[:80]})")
+        time.sleep((3 if is_rl else 1.5) + random.random() * 2)
     return (idx, f"seg {idx} failed: {last_err[:120]}")
 
 def refresh_playlist_urls():
     if not playlist_url:
         return {}
     if movy_warm:
-        subprocess.run(["curl", "-sS", "--max-time", "25", "-A", ua, movy_warm],
+        subprocess.run(["curl", "-sS", "--max-time", "20", "-A", ua, movy_warm],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1.5)
-    r = subprocess.run(["curl", "-sS", "--fail", "--max-time", "25", "-A", ua] + extra + [playlist_url],
+    r = subprocess.run(["curl", "-sS", "--fail", "--max-time", "20", "-A", ua] + extra + [playlist_url],
                        capture_output=True)
     if r.returncode != 0:
         return {}
@@ -697,38 +721,44 @@ def refresh_playlist_urls():
         segs.append(absu(ln))
     return {f"{i:08d}": u for i, u in enumerate(segs)}
 
-# Gentler concurrency for Movy / boldnexus CDN to avoid 403 burst WAF
 is_movy = ("movy" in playlist_url.lower()) or bool(movy_warm)
 workers = 5 if is_movy else 10
 
-failed = {}
-done = 0
-with ThreadPoolExecutor(max_workers=workers) as ex:
-    for res in ex.map(dl, entries):
-        done += 1
-        if res:
-            failed[res[0]] = res[1]
-        if done % 100 == 0:
-            print(f"[hls] {done}/{len(entries)}", flush=True)
+def run_pass(todo, w):
+    with state_lock:
+        consec_fail[0] = 0
+        last_ok_ts[0] = time.time()
+        circuit_open[0] = False
+        rate_limit_until[0] = 0.0
+    failed = {}
+    done = 0
+    with ThreadPoolExecutor(max_workers=w) as ex:
+        for res in ex.map(lambda e: dl(e, retries=3, respect_circuit=True), todo):
+            done += 1
+            if res:
+                failed[res[0]] = res[1]
+            if done % 100 == 0:
+                print(f"[hls] {done}/{len(todo)}", flush=True)
+    return failed
 
-# Recovery passes: refresh signed playlist URLs and retry ONLY failed segments slowly
-for rnd in range(1, 4):
+failed = run_pass(entries, workers)
+
+# Up to 2 fast playlist-refresh recovery passes (abort quickly if CDN stays blocked!)
+for rnd in range(1, 3):
     if not failed:
         break
-    print(f"[hls] recovery round {rnd}/3 for {len(failed)} failed segment(s) — refreshing playlist...", flush=True)
-    time.sleep(5 * rnd)
+    print(f"[hls] recovery round {rnd}/2 for {len(failed)} failed segment(s) — refreshing playlist...", flush=True)
+    time.sleep(4 * rnd)
     fresh_map = refresh_playlist_urls()
     url_map = dict(entries)
     retry_list = [(idx, fresh_map.get(idx, url_map[idx])) for idx in sorted(failed.keys())]
-    still_failed = {}
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        for res in ex.map(lambda e: dl(e, retries=4), retry_list):
-            if res:
-                still_failed[res[0]] = res[1]
-    failed = still_failed
+    before = len(failed)
+    failed = run_pass(retry_list, 3 if len(retry_list) > 10 else 2)
+    if len(failed) == before:
+        print(f"[hls] aborting early: 0 progress after playlist refresh ({len(failed)} failed)", flush=True)
+        break
 
 if failed:
-    # Allow skipping up to max(3, 1%) permanently dead upstream segments so 99%+ episodes still succeed
     max_skip = min(3, max(1, len(entries) // 100))
     if len(failed) <= max_skip and len(entries) >= 50:
         print(f"[hls] WARNING: skipping {len(failed)}/{len(entries)} permanently 403 upstream segment(s): {list(failed.keys())}", flush=True)
@@ -738,7 +768,7 @@ if failed:
                 os.remove(p)
     else:
         print("\n".join(list(failed.values())[:5]))
-        print(f"[hls] {len(failed)} segments failed")
+        print(f"[hls] {len(failed)} segments failed — aborting cleanly to free slot")
         sys.exit(1)
 
 print(f"[hls] downloaded {len(entries) - len(failed)}/{len(entries)} segments")
