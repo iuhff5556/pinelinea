@@ -67,6 +67,10 @@ on:
         description: "Optional secondary stream URL (e.g. Thuyet Minh) to mux as Dual-Audio"
         required: false
         default: ""
+      audio_tag:
+        description: "Optional dubbing tag e.g. FFVN / USLT"
+        required: false
+        default: ""
       extra_audio_label:
         description: "Optional label for extra audio track (e.g. Thuyet Minh / Long Tieng)"
         required: false
