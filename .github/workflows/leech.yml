@@ -179,6 +179,7 @@ jobs:
           export PROGRESS_URL="${WEBHOOK_URL/external-complete/external-progress}"
           SRC_FILE="$(cat leech_work/source_path)"
           echo "=== preparing & uploading: $(basename "$SRC_FILE") ($(du -h "$SRC_FILE" | cut -f1))"
+          python3 scripts/fetch_subs.py --video "$SRC_FILE" --title "$TITLE" --year "$YEAR" --imdb-id "$IMDB" --tmdb-id "$TMDB" --media-type "$MTYPE" --season "$SEASON" --episode "$EPISODE" --out subtitles.json || true
           bash scripts/split.sh "$SRC_FILE" parts
           rm -rf parts/final
           python3 scripts/prepare.py \
@@ -225,6 +226,11 @@ jobs:
               parts = json.load(open("parts.json"))
           except Exception:
               pass
+          subtitles = []
+          try:
+              subtitles = json.load(open("subtitles.json"))
+          except Exception:
+              pass
           failure_reason = ""
           for cand in ("failure_reason.txt", "/tmp/failure_reason.txt"):
               try:
@@ -247,6 +253,7 @@ jobs:
               "channel_id": os.environ.get("TG_CHANNEL_ID", ""),
               "meta": meta,
               "parts": parts,
+              "subtitles": subtitles,
           }
           req = urllib.request.Request(
               os.environ["WEBHOOK_URL"],
