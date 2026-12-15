@@ -188,7 +188,7 @@ def extract_embedded_subs(video_path: str):
 def fetch_from_subdl(api_key: str, args, lang_code: str):
     if not api_key:
         return None
-    subdl_lang = "VI" if lang_code == "vie" else "EN"
+    subdl_lang = {"vie": "VI", "eng": "EN", "chi": "ZH", "kor": "KO", "jpn": "JA"}.get(lang_code, lang_code[:2].upper())
     params = {"api_key": api_key, "languages": subdl_lang, "subs_per_page": "15"}
     if args.imdb_id:
         params["imdb_id"] = args.imdb_id
@@ -229,7 +229,7 @@ def fetch_from_subdl(api_key: str, args, lang_code: str):
 
 
 def fetch_from_subsource(api_key: str, args, lang_code: str):
-    lang_name = "vietnamese" if lang_code == "vie" else "english"
+    lang_name = {"vie": "vietnamese", "eng": "english", "chi": "chinese_bg_code", "kor": "korean", "jpn": "japanese"}.get(lang_code, lang_code)
     hdrs = {}
     if api_key:
         hdrs["X-API-Key"] = api_key
@@ -299,7 +299,7 @@ def fetch_from_subsource(api_key: str, args, lang_code: str):
 def fetch_from_opensubtitles(api_key: str, args, lang_code: str, moviehash: str):
     if not api_key:
         return None
-    os_lang = "vi" if lang_code == "vie" else "en"
+    os_lang = {"vie": "vi", "eng": "en", "chi": "zh-cn", "kor": "ko", "jpn": "ja"}.get(lang_code, lang_code[:2].lower())
     params = {
         "languages": os_lang,
         "ai_translated": "exclude",
@@ -425,8 +425,10 @@ def main():
         json.dump([], open(args.out, "w", encoding="utf-8"))
         return 0
 
-    results = extract_embedded_subs(args.video)
-    need_langs = [l for l in ("vie", "eng") if l not in results]
+    target_langs = cfg.get("languages") or ["vie", "eng"]
+    all_emb = extract_embedded_subs(args.video)
+    results = {k: v for k, v in all_emb.items() if k in target_langs}
+    need_langs = [l for l in target_langs if l not in results]
 
     if need_langs and (cfg.get("subdl_api_key") or cfg.get("opensubtitles_api_key") or True):
         moviehash = compute_osdb_hash(args.video)
@@ -443,7 +445,7 @@ def main():
             if ffsub_bin is None:
                 ffsub_bin = ensure_ffsubsync()
             final_text, was_synced = sync_srt_with_video(ffsub_bin, args.video, raw_text)
-            lang_label = "Tiếng Việt" if lang == "vie" else "English"
+            lang_label = {"vie": "Tiếng Việt", "eng": "English", "chi": "Chinese", "kor": "Korean", "jpn": "Japanese"}.get(lang, lang.upper())
             sync_tag = " · Synced" if was_synced else ""
             results[lang] = {
                 "lang": lang,
