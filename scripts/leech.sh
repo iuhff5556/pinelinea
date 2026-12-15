@@ -913,6 +913,7 @@ cur_iv_hex = None
 seg_idx = 1 if has_map else 0
 seq_num = media_seq
 decrypted = 0
+map_decrypted = False
 
 for raw in doc.splitlines():
     line = raw.strip()
@@ -928,6 +929,23 @@ for raw in doc.splitlines():
             cur_key_uri = um.group(1) if um else None
             ivm = re.search(r"IV=0x([0-9a-fA-F]+)", attrs)
             cur_iv_hex = ivm.group(1).zfill(32) if ivm else None
+        continue
+    # RFC 8216 §4.3.2.5: if #EXT-X-KEY appears BEFORE #EXT-X-MAP, the init segment (seg_00000000) is ALSO encrypted!
+    if line.startswith("#EXT-X-MAP:") and has_map and not map_decrypted:
+        if cur_key_uri:
+            key_hex = fetch_key_hex(cur_key_uri)
+            iv_hex = cur_iv_hex if cur_iv_hex else f"{media_seq:032x}"
+            init_path = os.path.join(segdir, "seg_00000000")
+            if os.path.exists(init_path):
+                tmp_path = init_path + ".dec"
+                subprocess.check_call([
+                    "openssl", "enc", "-d", "-aes-128-cbc",
+                    "-K", key_hex, "-iv", iv_hex,
+                    "-in", init_path, "-out", tmp_path,
+                ])
+                os.replace(tmp_path, init_path)
+                decrypted += 1
+        map_decrypted = True
         continue
     if line.startswith("#"):
         continue
@@ -1010,6 +1028,85 @@ if errs:
 print(f"[hls-audio] all {len(entries)} audio segments downloaded", flush=True)
 PYAD
     if [[ $? -eq 0 ]]; then
+      if grep -q "METHOD=AES-128" "$WORK/audio.m3u8"; then
+        echo "[leech] AES-128 separate audio HLS detected: decrypting audio segments"
+        python3 - "$WORK/audio.m3u8" "$AURL" "$ASEGDIR" "$BROWSER_UA" "$HEADERS_JSON" <<'PYADEC' || { echo "[leech] AES-128 audio decrypt failed"; exit 9; }
+import sys, os, re, json, subprocess
+from urllib.parse import urljoin
+
+pl_path, base_url, segdir, ua, headers_json = sys.argv[1:6]
+doc = open(pl_path).read()
+extra = []
+try:
+    for k, v in json.loads(headers_json or "{}").items():
+        if k.lower() != "user-agent":
+            extra += ["-H", f"{k}: {v}"]
+except Exception:
+    pass
+
+key_cache = {}
+def fetch_key_hex(uri):
+    u = urljoin(base_url, uri)
+    if u not in key_cache:
+        cmd = ["curl", "-sS", "--fail", "--connect-timeout", "15", "--max-time", "30", "--retry", "3", "-A", ua] + extra + [u]
+        kb = subprocess.check_output(cmd)
+        if len(kb) != 16:
+            raise RuntimeError(f"invalid AES-128 audio key length {len(kb)} from {u}")
+        key_cache[u] = kb.hex()
+    return key_cache[u]
+
+seq_m = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", doc)
+media_seq = int(seq_m.group(1)) if seq_m else 0
+has_map = bool(re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc))
+cur_key_uri = None
+cur_iv_hex = None
+seg_idx = 1 if has_map else 0
+seq_num = media_seq
+decrypted = 0
+map_decrypted = False
+
+for raw in doc.splitlines():
+    line = raw.strip()
+    if not line:
+        continue
+    if line.startswith("#EXT-X-KEY:"):
+        attrs = line[len("#EXT-X-KEY:"):]
+        if "METHOD=NONE" in attrs:
+            cur_key_uri = None
+            cur_iv_hex = None
+        elif "METHOD=AES-128" in attrs:
+            um = re.search(r'URI="([^"]+)"', attrs)
+            cur_key_uri = um.group(1) if um else None
+            ivm = re.search(r"IV=0x([0-9a-fA-F]+)", attrs)
+            cur_iv_hex = ivm.group(1).zfill(32) if ivm else None
+        continue
+    if line.startswith("#EXT-X-MAP:") and has_map and not map_decrypted:
+        if cur_key_uri:
+            key_hex = fetch_key_hex(cur_key_uri)
+            iv_hex = cur_iv_hex if cur_iv_hex else f"{media_seq:032x}"
+            init_path = os.path.join(segdir, "seg_00000000")
+            if os.path.exists(init_path):
+                tmp_path = init_path + ".dec"
+                subprocess.check_call(["openssl", "enc", "-d", "-aes-128-cbc", "-K", key_hex, "-iv", iv_hex, "-in", init_path, "-out", tmp_path])
+                os.replace(tmp_path, init_path)
+                decrypted += 1
+        map_decrypted = True
+        continue
+    if line.startswith("#"):
+        continue
+    if cur_key_uri:
+        key_hex = fetch_key_hex(cur_key_uri)
+        iv_hex = cur_iv_hex if cur_iv_hex else f"{seq_num:032x}"
+        seg_path = os.path.join(segdir, f"seg_{seg_idx:08d}")
+        tmp_path = seg_path + ".dec"
+        subprocess.check_call(["openssl", "enc", "-d", "-aes-128-cbc", "-K", key_hex, "-iv", iv_hex, "-in", seg_path, "-out", tmp_path])
+        os.replace(tmp_path, seg_path)
+        decrypted += 1
+    seg_idx += 1
+    seq_num += 1
+print(f"[hls-audio] decrypted {decrypted} AES-128 audio segments", flush=True)
+PYADEC
+      fi
       : > "$WORK/audio.bin"
       for f in "$ASEGDIR"/seg_*; do cat "$f" >> "$WORK/audio.bin"; done
       HAS_SEP_AUDIO=1
@@ -1025,8 +1122,15 @@ PYAD
     else
       ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.bin" -map 0 -c copy -movflags +faststart "$WORK/video.mp4" && rm -f "$WORK/combined.bin"
     fi
-    [[ -f "$WORK/video.mp4" ]] || mv "$WORK/combined.bin" "$WORK/video.mp4"
-    echo "[leech] fMP4 HLS: ready $(du -h "$WORK/video.mp4" | cut -f1)"
+    if [[ ! -s "$WORK/video.mp4" ]]; then
+      echo "[leech] ERROR: fMP4 remux failed (refusing to upload raw unplayable combined.bin)"
+      exit 11
+    fi
+    if ! ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$WORK/video.mp4" | grep -q .; then
+      echo "[leech] ERROR: ffprobe found no valid video stream in remuxed fMP4"
+      exit 11
+    fi
+    echo "[leech] fMP4 HLS: verified & ready $(du -h "$WORK/video.mp4" | cut -f1)"
   else
     mv "$WORK/combined.bin" "$WORK/combined.ts"
     echo "[leech] TS HLS: remuxing locally"
