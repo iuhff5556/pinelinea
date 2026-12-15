@@ -83,21 +83,67 @@ const chromeBin = process.argv[3];
 const outPath = process.argv[4];
 const sizePath = process.argv[5];
 
+async function launchChromeTab(sessionNum) {
+  let lastErr = "Chrome debug target not ready";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const profDir = `/tmp/abyss_chrome_${Date.now()}_${sessionNum}_${attempt}`;
+    const dbgPort = 9300 + ((sessionNum * 17 + attempt * 31 + Math.floor(Math.random() * 200)) % 600);
+    let stderrTail = "";
+    const chrome = spawn(chromeBin, [
+      "--headless=new",
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+      "--disable-gpu",
+      "--disable-dev-shm-usage",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-extensions",
+      "--disable-background-networking",
+      "--disable-sync",
+      "--metrics-recording-only",
+      "--disable-blink-features=AutomationControlled",
+      "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "--remote-debugging-address=127.0.0.1",
+      `--remote-debugging-port=${dbgPort}`,
+      "--window-size=1280,720",
+      `--user-data-dir=${profDir}`,
+      "about:blank",
+    ], { stdio: ["ignore", "ignore", "pipe"] });
+    if (chrome.stderr) {
+      chrome.stderr.on("data", (buf) => {
+        stderrTail = (stderrTail + buf.toString()).slice(-400);
+      });
+    }
+    let exited = false;
+    chrome.on("exit", () => { exited = true; });
+
+    let tab = null;
+    for (let i = 0; i < 100; i++) {
+      if (exited) break;
+      await new Promise((r) => setTimeout(r, 300));
+      try {
+        const res = await fetch(`http://127.0.0.1:${dbgPort}/json/list`, { signal: AbortSignal.timeout(1500) });
+        if (res.ok) {
+          const arr = await res.json();
+          tab = arr.find((t) => t.type === "page");
+          if (tab && tab.webSocketDebuggerUrl) break;
+        }
+      } catch {}
+    }
+    if (tab && tab.webSocketDebuggerUrl) {
+      return { chrome, profDir, tab };
+    }
+    lastErr = `Chrome debug target not ready (attempt ${attempt}/3, exited=${exited}${stderrTail ? ", stderr=" + stderrTail.replace(/\s+/g, " ").trim().slice(-160) : ""})`;
+    console.error("[abyss]", lastErr);
+    try { chrome.kill("SIGKILL"); } catch {}
+    try { fs.rmSync(profDir, { recursive: true, force: true }); } catch {}
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  throw new Error(lastErr);
+}
+
 async function startAbyssSession(sessionNum, preferredLabel) {
-  const profDir = `/tmp/abyss_chrome_${Date.now()}_${sessionNum}`;
-  const dbgPort = 9333 + (sessionNum % 50);
-  const chrome = spawn(chromeBin, [
-    "--headless=new",
-    "--no-sandbox",
-    "--disable-gpu",
-    "--disable-dev-shm-usage",
-    "--disable-blink-features=AutomationControlled",
-    "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    `--remote-debugging-port=${dbgPort}`,
-    "--window-size=1280,720",
-    `--user-data-dir=${profDir}`,
-    "about:blank",
-  ], { stdio: "ignore" });
+  const { chrome, profDir, tab } = await launchChromeTab(sessionNum);
 
   let ws = null;
   const cleanup = () => {
@@ -107,16 +153,6 @@ async function startAbyssSession(sessionNum, preferredLabel) {
   };
 
   try {
-    let tab = null;
-    for (let i = 0; i < 40; i++) {
-      await new Promise((r) => setTimeout(r, 300));
-      try {
-        const arr = await (await fetch(`http://127.0.0.1:${dbgPort}/json/list`)).json();
-        tab = arr.find((t) => t.type === "page");
-        if (tab) break;
-      } catch {}
-    }
-    if (!tab) throw new Error("Chrome debug target not ready");
 
     ws = new WebSocket(tab.webSocketDebuggerUrl);
     let nextId = 1;
