@@ -356,6 +356,41 @@ def fetch_from_opensubtitles(api_key: str, args, lang_code: str, moviehash: str)
     return None
 
 
+def fetch_from_opensubtitles_v3_public(args, lang_code: str):
+    if not args.imdb_id:
+        return None
+    imdb = args.imdb_id if args.imdb_id.startswith("tt") else f"tt{args.imdb_id}"
+    is_series = args.media_type == "series" and args.season and args.episode
+    stype = "series" if is_series else "movie"
+    sid = f"{imdb}:{args.season}:{args.episode}" if is_series else imdb
+    want = {lang_code.lower()}
+    if lang_code == "vie": want.add("vi")
+    if lang_code == "eng": want.add("en")
+    if lang_code == "chi": want.update({"zh", "zho", "zht"})
+    if lang_code == "kor": want.add("ko")
+    if lang_code == "jpn": want.add("ja")
+    url = f"https://opensubtitles-v3.strem.io/subtitles/{stype}/{urllib.parse.quote(sid)}.json"
+    data = http_json(url, headers={"User-Agent": "EmilyHub/1.0"}, timeout=15)
+    if not isinstance(data, dict):
+        return None
+    cands = []
+    for s in (data.get("subtitles") or []):
+        if not s.get("url") or str(s.get("lang") or "").lower() not in want:
+            continue
+        meta = f"{s.get('subtitleFileName','')} {s.get('movieReleaseName','')} {s.get('releaseGroup','')}"
+        if is_ai_release(meta):
+            continue
+        cands.append((score_candidate(meta), s["url"]))
+    cands.sort(key=lambda x: x[0], reverse=True)
+    for _, dl_url in cands[:3]:
+        blob = http_bytes(dl_url, headers={"User-Agent": "EmilyHub/1.0"}, timeout=20)
+        if not blob:
+            continue
+        srt = extract_srt_from_blob(blob)
+        if srt:
+            return ("OpenSubtitles", srt)
+    return None
+
 def ensure_ffsubsync() -> str:
     for cand in (os.path.expanduser("~/.venv-leech/bin/ffsubsync"), "ffsubsync"):
         try:
@@ -438,6 +473,7 @@ def main():
                 fetch_from_subdl(cfg.get("subdl_api_key", ""), args, lang)
                 or fetch_from_subsource(cfg.get("subsource_api_key", ""), args, lang)
                 or fetch_from_opensubtitles(cfg.get("opensubtitles_api_key", ""), args, lang, moviehash)
+                or fetch_from_opensubtitles_v3_public(args, lang)
             )
             if not hit:
                 continue
