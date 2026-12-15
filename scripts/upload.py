@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import math
 import os
+import random
 import re
 import sys
 import time
@@ -218,23 +219,57 @@ async def main() -> int:
         print("[upload] FATAL: no bot token or session string", flush=True)
         return 2
 
-    # one client per bot (or single session client)
-    # only use as many bots as there are parts — fewer simultaneous authorizations per job.
-    # rotate the starting bot by job content so concurrent jobs spread across the pool.
-    use_tokens = tokens
-    if tokens and len(tokens) > len(args.parts):
-        offset = hash(args.parts[0]) % len(tokens)
-        use_tokens = [tokens[(offset + i) % len(tokens)] for i in range(len(args.parts))]
+    # Authorize up to min(len(tokens), len(args.parts)) bots, shuffling the full pool
+    # so concurrent runner jobs spread across all bots and automatically fall back to
+    # other bots (or wait out FloodWait) instead of failing on a single rate-limited bot.
     clients = []
-    if use_tokens:
-        for i, tok in enumerate(use_tokens):
-            clients.append(Client(f"leech-bot{i + 1}", api_id=api_id, api_hash=api_hash, bot_token=tok,
-                                  in_memory=True, no_updates=True, sleep_threshold=900))
+    if tokens:
+        need = min(len(tokens), max(1, len(args.parts)))
+        pool = list(tokens)
+        random.shuffle(pool)
+        print(f"[upload] need {need} uploader(s) for {len(args.parts)} part(s) (pool={len(pool)} bots)", flush=True)
+        for attempt in range(3):
+            min_wait = None
+            for idx, tok in enumerate(pool):
+                if len(clients) >= need:
+                    break
+                c = Client(f"leech-bot{attempt}_{idx + 1}", api_id=api_id, api_hash=api_hash, bot_token=tok,
+                           in_memory=True, no_updates=True, sleep_threshold=900)
+                try:
+                    await c.start()
+                    clients.append(c)
+                except FloodWait as fw:
+                    w = int(getattr(fw, "value", 30) or 30)
+                    if min_wait is None or w < min_wait:
+                        min_wait = w
+                    print(f"[upload] bot #{idx + 1} hit FloodWait({w}s) on auth — trying next bot", flush=True)
+                    try:
+                        await c.stop()
+                    except Exception:
+                        pass
+                except Exception as e:
+                    print(f"[upload] bot #{idx + 1} failed to authorize: {str(e)[:120]} — trying next bot", flush=True)
+                    try:
+                        await c.stop()
+                    except Exception:
+                        pass
+            if clients:
+                break
+            if min_wait is not None and attempt < 2:
+                wait_s = min(min_wait + random.randint(2, 6), 300)
+                print(f"[upload] all {len(pool)} bots rate-limited on auth; sleeping {wait_s}s before retry {attempt + 2}/3", flush=True)
+                await asyncio.sleep(wait_s)
     else:
-        clients.append(Client("leech-runner", api_id=api_id, api_hash=api_hash, session_string=session,
-                              in_memory=True, no_updates=True, sleep_threshold=900))
+        c = Client("leech-runner", api_id=api_id, api_hash=api_hash, session_string=session,
+                   in_memory=True, no_updates=True, sleep_threshold=900)
+        await c.start()
+        clients.append(c)
 
-    print(f"[upload] {len(clients)} uploader(s) for {len(args.parts)} part(s)", flush=True)
+    if not clients:
+        print("[upload] FATAL: no bot could authorize", flush=True)
+        return 3
+
+    print(f"[upload] {len(clients)} uploader(s) ready for {len(args.parts)} part(s)", flush=True)
     results = [None] * len(args.parts)
     UPLOAD_TOTAL["bytes"] = sum(os.path.getsize(p) for p in args.parts)
     report_upload_progress(0)
@@ -253,20 +288,6 @@ async def main() -> int:
                 print(f"[upload] {os.path.basename(path)} failed on bot{bot_idx + 1}: {str(e)[:120]} — trying next", flush=True)
                 await asyncio.sleep(5)
         raise last_err or RuntimeError("upload failed on all bots")
-
-    # connect clients in parallel; drop bots that fail authorization instead of dying
-    async def _start_one(c):
-        try:
-            await c.start()
-            return c
-        except Exception as e:
-            print(f"[upload] a bot failed to authorize: {str(e)[:100]} — skipping it", flush=True)
-            return None
-    live = [c for c in await asyncio.gather(*(_start_one(c) for c in clients)) if c is not None]
-    clients[:] = live
-    if not clients:
-        print("[upload] FATAL: no bot could authorize", flush=True)
-        return 3
     try:
         # one part per bot at a time: each part already uses CONNECTIONS x INFLIGHT parallel requests
         sem = asyncio.Semaphore(max(1, len(clients)))
