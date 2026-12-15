@@ -228,15 +228,36 @@ async def main() -> int:
         pool = list(tokens)
         random.shuffle(pool)
         print(f"[upload] need {need} uploader(s) for {len(args.parts)} part(s) (pool={len(pool)} bots)", flush=True)
+        bad_tokens = set()
         for attempt in range(3):
             min_wait = None
             for idx, tok in enumerate(pool):
                 if len(clients) >= need:
                     break
+                if tok in bad_tokens:
+                    continue
                 c = Client(f"leech-bot{attempt}_{idx + 1}", api_id=api_id, api_hash=api_hash, bot_token=tok,
                            in_memory=True, no_updates=True, sleep_threshold=900)
                 try:
                     await c.start()
+                    # Pre-flight: verify channel access & warm peer cache BEFORE uploading GBs of data
+                    try:
+                        await c.resolve_peer(channel)
+                    except Exception as pe:
+                        bot_label = f"bot #{idx + 1}"
+                        try:
+                            me = await c.get_me()
+                            if getattr(me, "username", None):
+                                bot_label = f"@{me.username}"
+                        except Exception:
+                            pass
+                        print(f"[upload] {bot_label} cannot access channel ({str(pe)[:100]}) — add it as channel Admin; skipping", flush=True)
+                        bad_tokens.add(tok)
+                        try:
+                            await c.stop()
+                        except Exception:
+                            pass
+                        continue
                     clients.append(c)
                 except FloodWait as fw:
                     w = int(getattr(fw, "value", 30) or 30)
