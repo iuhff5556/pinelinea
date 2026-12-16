@@ -969,11 +969,65 @@ print(f"[hls] decrypted {decrypted} AES-128 segments", flush=True)
 PYDEC
   fi
 
-  # concatenate in order
+  # concatenate in order (strip disguised image headers like WebP/PNG/JPEG/GIF before MPEG-TS 0x47 sync)
   INIT=""
   grep -q "EXT-X-MAP" "$WORK/playlist.m3u8" && INIT="fmp4"
-  : > "$WORK/combined.bin"
-  for f in "$SEGDIR"/seg_*; do cat "$f" >> "$WORK/combined.bin"; done
+  if [[ "$INIT" != "fmp4" ]]; then
+    python3 - "$SEGDIR" "$WORK/combined.bin" <<'PYCAT'
+import sys, os, glob
+
+segdir, out_path = sys.argv[1], sys.argv[2]
+files = sorted(glob.glob(os.path.join(segdir, "seg_*")))
+stripped_count = 0
+stripped_bytes = 0
+
+def find_ts_offset(buf):
+    n = len(buf)
+    if n >= 377 and buf[0] == 0x47 and buf[188] == 0x47 and buf[376] == 0x47:
+        return 0
+    if n >= 189 and buf[0] == 0x47 and buf[188] == 0x47:
+        return 0
+    limit = min(n - 377, 65536)
+    pos = 0
+    while pos <= limit:
+        idx = buf.find(b"\x47", pos, limit + 1)
+        if idx < 0:
+            break
+        if buf[idx + 188] == 0x47 and buf[idx + 376] == 0x47:
+            return idx
+        pos = idx + 1
+    limit2 = min(n - 189, 65536)
+    pos = 0
+    while pos <= limit2:
+        idx = buf.find(b"\x47", pos, limit2 + 1)
+        if idx < 0:
+            break
+        if buf[idx + 188] == 0x47:
+            return idx
+        pos = idx + 1
+    return 0
+
+with open(out_path, "wb") as out:
+    for fp in files:
+        with open(fp, "rb") as f:
+            data = f.read()
+        if not data:
+            continue
+        off = find_ts_offset(data)
+        if off > 0:
+            stripped_count += 1
+            stripped_bytes += off
+            out.write(data[off:])
+        else:
+            out.write(data)
+
+if stripped_count > 0:
+    print(f"[leech] stripped disguised non-TS header (e.g. WebP/PNG/JPEG) from {stripped_count}/{len(files)} segments ({stripped_bytes} bytes)", flush=True)
+PYCAT
+  else
+    : > "$WORK/combined.bin"
+    for f in "$SEGDIR"/seg_*; do cat "$f" >> "$WORK/combined.bin"; done
+  fi
   # Download separate HLS audio track if master playlist declared #EXT-X-MEDIA:TYPE=AUDIO
   HAS_SEP_AUDIO=0
   if [[ -n "${AURL:-}" ]]; then
@@ -1140,7 +1194,7 @@ PYADEC
       ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -i "$WORK/audio.bin" -map 0:v -map 1:a -c copy -bsf:a aac_adtstoasc -movflags +faststart -metadata:s:a:0 language="${ALANG:-eng}" "$WORK/video.mp4" || ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -i "$WORK/audio.bin" -map 0:v -map 1:a -c copy -movflags +faststart "$WORK/video.mp4"
       rm -f "$WORK/audio.bin"
     else
-      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0 -c copy -bsf:a aac_adtstoasc -movflags +faststart "$WORK/video.mp4" || ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0 -c copy -movflags +faststart "$WORK/video.mp4"
+      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0:v:0 -map 0:a? -c copy -bsf:a aac_adtstoasc -movflags +faststart "$WORK/video.mp4" || ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0:v:0 -map 0:a? -c copy -movflags +faststart "$WORK/video.mp4"
     fi
   fi
   rm -rf "$SEGDIR"
