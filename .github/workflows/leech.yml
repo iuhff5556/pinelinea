@@ -119,6 +119,7 @@ jobs:
           JOB_ID: ${{ inputs.job_id }}
           EXTRA_AUDIO_URL: ${{ inputs.extra_audio_url }}
           EXTRA_AUDIO_LABEL: ${{ inputs.extra_audio_label }}
+          ORIG_LANG: ${{ inputs.orig_lang }}
         run: |
           echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
           if [ -d /mnt ] && [ "$(df --output=avail -B1G /mnt | tail -1)" -gt "$(df --output=avail -B1G / | tail -1)" ]; then
