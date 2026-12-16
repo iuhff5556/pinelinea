@@ -622,8 +622,9 @@ if [[ "$IS_HLS" == "1" ]]; then
   if grep -q "EXT-X-STREAM-INF" "$WORK/playlist.m3u8"; then
     VURL=$(python3 - "$WORK/playlist.m3u8" "$URL" <<'PYV'
 import sys, re
+from urllib.parse import urljoin
 doc = open(sys.argv[1]).read()
-base = sys.argv[2].rsplit("/", 1)[0] + "/"
+base_url = sys.argv[2]
 best, best_bw = None, -1
 lines = [l.strip() for l in doc.splitlines() if l.strip()]
 for i, l in enumerate(lines):
@@ -632,15 +633,16 @@ for i, l in enumerate(lines):
         url = lines[i+1] if i+1 < len(lines) else ""
         if url and bw > best_bw:
             best, best_bw = url, bw
-if best and not best.startswith("http"):
-    best = base + best
+if best:
+    best = urljoin(base_url, best)
 print(best or "")
 PYV
 )
     AUDIO_INFO=$(python3 - "$WORK/playlist.m3u8" "$URL" <<'PYA'
 import sys, re
+from urllib.parse import urljoin
 doc = open(sys.argv[1]).read()
-base = sys.argv[2].rsplit("/", 1)[0] + "/"
+base_url = sys.argv[2]
 cands = []
 for line in doc.splitlines():
     line = line.strip()
@@ -648,9 +650,7 @@ for line in doc.splitlines():
         um = re.search(r'URI="([^"]+)"', line)
         if not um:
             continue
-        uri = um.group(1)
-        if not uri.startswith("http"):
-            uri = base + uri
+        uri = urljoin(base_url, um.group(1))
         lm = re.search(r'LANGUAGE="([^"]+)"', line)
         lang = (lm.group(1) if lm else "und").lower()
         is_def = "DEFAULT=YES" in line
@@ -672,8 +672,9 @@ PYA
   # build ordered segment list: EXT-X-MAP init first, then media segs
   python3 - "$WORK/playlist.m3u8" "$URL" "$WORK/seglist.txt" <<'PYS'
 import sys, re
+from urllib.parse import urljoin
 doc = open(sys.argv[1]).read()
-base = sys.argv[2].rsplit("/", 1)[0] + "/"
+base_url = sys.argv[2]
 segs = []
 m = re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc)
 if m:
@@ -683,7 +684,7 @@ for line in doc.splitlines():
     if line and not line.startswith("#"):
         segs.append(line)
 def absu(u):
-    return u if u.startswith("http") else base + u
+    return urljoin(base_url, u)
 with open(sys.argv[3], "w") as f:
     for i, u in enumerate(segs):
         f.write(f"{i:08d}\t{absu(u)}\n")
@@ -876,10 +877,10 @@ PYD
     echo "[leech] AES-128 HLS detected: decrypting segments"
     python3 - "$WORK/playlist.m3u8" "$URL" "$SEGDIR" "$BROWSER_UA" "$HEADERS_JSON" <<'PYDEC' || { echo "[leech] AES-128 decrypt failed"; exit 9; }
 import sys, re, json, subprocess, os
+from urllib.parse import urljoin
 
 pl_path, base_url, segdir, ua, headers_json = sys.argv[1:6]
 doc = open(pl_path).read()
-base = base_url.rsplit("/", 1)[0] + "/"
 
 extra = []
 try:
@@ -891,7 +892,7 @@ except Exception:
     pass
 
 def absu(u):
-    return u if u.startswith("http") else base + u
+    return urljoin(base_url, u)
 
 key_cache = {}
 def fetch_key_hex(uri):
@@ -982,8 +983,9 @@ PYDEC
     curl "${curl_flags[@]}" -o "$WORK/audio.m3u8" "$AURL"
     python3 - "$WORK/audio.m3u8" "$AURL" "$WORK/aseglist.txt" <<'PYAS'
 import sys, re
+from urllib.parse import urljoin
 doc = open(sys.argv[1]).read()
-base = sys.argv[2].rsplit("/", 1)[0] + "/"
+base_url = sys.argv[2]
 segs = []
 m = re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc)
 if m:
@@ -994,7 +996,7 @@ for line in doc.splitlines():
         segs.append(line)
 with open(sys.argv[3], "w") as f:
     for i, u in enumerate(segs):
-        absu = u if u.startswith("http") else base + u
+        absu = urljoin(base_url, u)
         f.write(f"{i:08d}\t{absu}\n")
 PYAS
     ANSEG=$(wc -l < "$WORK/aseglist.txt" | tr -d " ")
