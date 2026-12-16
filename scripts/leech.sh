@@ -638,34 +638,101 @@ if best:
 print(best or "")
 PYV
 )
-    AUDIO_INFO=$(python3 - "$WORK/playlist.m3u8" "$URL" <<'PYA'
+    AUDIO_TRACKS=$(python3 - "$WORK/playlist.m3u8" "$URL" "${ORIG_LANG:-}" <<'PYA'
 import sys, re
 from urllib.parse import urljoin
+
 doc = open(sys.argv[1]).read()
 base_url = sys.argv[2]
+orig_lang = (sys.argv[3] or "").strip().lower()
+
+# Normalize ISO-639-1 / ISO-639-2 / common names to canonical 3-letter ISO-639-2 codes
+ISO_MAP = {
+    "ko": "kor", "kor": "kor", "korean": "kor",
+    "ja": "jpn", "jp": "jpn", "jpn": "jpn", "japanese": "jpn",
+    "zh": "zho", "cn": "zho", "zh-cn": "zho", "zh-tw": "zho", "zho": "zho", "chi": "zho", "cmn": "zho", "yue": "zho", "chinese": "zho", "mandarin": "zho", "cantonese": "zho",
+    "en": "eng", "eng": "eng", "en-us": "eng", "en-gb": "eng", "english": "eng",
+    "vi": "vie", "vn": "vie", "vie": "vie", "vietnamese": "vie",
+    "fr": "fra", "fra": "fra", "fre": "fra", "french": "fra",
+    "es": "spa", "spa": "spa", "spanish": "spa",
+    "de": "deu", "deu": "deu", "ger": "deu", "german": "deu",
+    "th": "tha", "tha": "tha", "thai": "tha",
+    "it": "ita", "ita": "ita", "italian": "ita",
+    "pt": "por", "por": "por", "portuguese": "por",
+    "ru": "rus", "rus": "rus", "russian": "rus",
+    "hi": "hin", "hin": "hin", "hindi": "hin",
+    "id": "ind", "ind": "ind", "indonesian": "ind",
+    "tr": "tur", "tur": "tur", "turkish": "tur",
+}
+def norm_lang(code, name=""):
+    c = (code or "").strip().lower()
+    if c in ISO_MAP:
+        return ISO_MAP[c]
+    if "-" in c and c.split("-")[0] in ISO_MAP:
+        return ISO_MAP[c.split("-")[0]]
+    n = (name or "").strip().lower()
+    for k, v in ISO_MAP.items():
+        if len(k) >= 3 and re.search(r'\b' + re.escape(k) + r'\b', n):
+            return v
+    return c[:3] if len(c) >= 2 else "und"
+
+want_orig = norm_lang(orig_lang) if orig_lang else ""
 cands = []
-for line in doc.splitlines():
+seen_uris = set()
+for idx, line in enumerate(doc.splitlines()):
     line = line.strip()
     if line.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in line:
         um = re.search(r'URI="([^"]+)"', line)
         if not um:
             continue
         uri = urljoin(base_url, um.group(1))
+        if uri in seen_uris:
+            continue
+        seen_uris.add(uri)
         lm = re.search(r'LANGUAGE="([^"]+)"', line)
-        lang = (lm.group(1) if lm else "und").lower()
+        nm = re.search(r'NAME="([^"]+)"', line)
+        raw_lang = (lm.group(1) if lm else "und").strip()
+        name = (nm.group(1) if nm else raw_lang).strip()
+        iso3 = norm_lang(raw_lang, name)
         is_def = "DEFAULT=YES" in line
-        score = (100 if is_def else 0) + (50 if lang.startswith("en") else 40 if lang.startswith("vi") else 0)
-        cands.append((score, lang, uri))
-cands.sort(key=lambda x: -x[0])
+        is_orig_label = "original" in name.lower() or "orig" in name.lower()
+        is_ad = "audio description" in name.lower() or "descriptive" in name.lower() or "commentary" in name.lower()
+        # Primary score: TMDB original_language wins decisively over DEFAULT=YES (which sources often put on English dub!)
+        score = 0
+        if want_orig and iso3 == want_orig:
+            score += 500
+        if is_orig_label:
+            score += 150
+        if is_def:
+            score += 80
+        if is_ad:
+            score -= 300
+        cands.append((score, -idx, iso3, name, uri))
+
+cands.sort(key=lambda x: (-x[0], -x[1]))
+picked = []
 if cands:
-    _, lang, uri = cands[0]
-    print(f"{lang}\t{uri}")
+    primary = cands[0]
+    picked.append(("1", primary[2], primary[3], primary[4]))
+    # Secondary track: if primary is NOT English and playlist also has an English track, include English as Track 2!
+    if primary[2] != "eng":
+        eng_cands = [c for c in cands[1:] if c[2] == "eng" and c[4] != primary[4]]
+        if eng_cands:
+            sec = eng_cands[0]
+            picked.append(("2", sec[2], sec[3], sec[4]))
+for row in picked:
+    print("\t".join(row))
 PYA
 )
-    ALANG=$(printf "%s" "$AUDIO_INFO" | cut -f1)
-    AURL=$(printf "%s" "$AUDIO_INFO" | cut -f2-)
+    ALANG=$(printf "%s\n" "$AUDIO_TRACKS" | awk -F'\t' '$1=="1"{print $2; exit}')
+    ANAME=$(printf "%s\n" "$AUDIO_TRACKS" | awk -F'\t' '$1=="1"{print $3; exit}')
+    AURL=$(printf "%s\n" "$AUDIO_TRACKS" | awk -F'\t' '$1=="1"{print $4; exit}')
+    ALANG2=$(printf "%s\n" "$AUDIO_TRACKS" | awk -F'\t' '$1=="2"{print $2; exit}')
+    ANAME2=$(printf "%s\n" "$AUDIO_TRACKS" | awk -F'\t' '$1=="2"{print $3; exit}')
+    AURL2=$(printf "%s\n" "$AUDIO_TRACKS" | awk -F'\t' '$1=="2"{print $4; exit}')
     echo "[leech] master playlist, variant: $VURL"
-    [[ -n "$AURL" ]] && echo "[leech] separate audio track ($ALANG): $AURL"
+    [[ -n "$AURL" ]] && echo "[leech] separate audio track #1 (default, $ALANG / $ANAME): $AURL"
+    [[ -n "$AURL2" ]] && echo "[leech] separate audio track #2 ($ALANG2 / $ANAME2): $AURL2"
     curl "${curl_flags[@]}" -o "$WORK/playlist.m3u8" "$VURL"
     URL="$VURL"
   fi
@@ -1028,14 +1095,17 @@ PYCAT
     : > "$WORK/combined.bin"
     for f in "$SEGDIR"/seg_*; do cat "$f" >> "$WORK/combined.bin"; done
   fi
-  # Download separate HLS audio track if master playlist declared #EXT-X-MEDIA:TYPE=AUDIO
-  HAS_SEP_AUDIO=0
-  if [[ -n "${AURL:-}" ]]; then
-    echo "[leech] downloading separate audio track ($ALANG)"
-    ASEGDIR="$WORK/asegs"
-    mkdir -p "$ASEGDIR"
-    curl "${curl_flags[@]}" -o "$WORK/audio.m3u8" "$AURL"
-    python3 - "$WORK/audio.m3u8" "$AURL" "$WORK/aseglist.txt" <<'PYAS'
+  # Download separate HLS audio track(s): Track #1 (Original/Default) + optional Track #2 (English)
+  dl_hls_audio() {
+    local track_url="$1"
+    local track_label="$2"
+    local out_bin="$3"
+    local pl_file="$WORK/audio_${track_label}.m3u8"
+    local list_file="$WORK/aseglist_${track_label}.txt"
+    local segdir="$WORK/asegs_${track_label}"
+    mkdir -p "$segdir"
+    curl "${curl_flags[@]}" -o "$pl_file" "$track_url"
+    python3 - "$pl_file" "$track_url" "$list_file" <<'PYAS'
 import sys, re
 from urllib.parse import urljoin
 doc = open(sys.argv[1]).read()
@@ -1053,9 +1123,10 @@ with open(sys.argv[3], "w") as f:
         absu = urljoin(base_url, u)
         f.write(f"{i:08d}\t{absu}\n")
 PYAS
-    ANSEG=$(wc -l < "$WORK/aseglist.txt" | tr -d " ")
-    echo "[leech] downloading $ANSEG audio segments"
-    python3 - "$WORK/aseglist.txt" "$ASEGDIR" "$BROWSER_UA" "$HEADERS_JSON" <<'PYAD'
+    local nseg
+    nseg=$(wc -l < "$list_file" | tr -d " ")
+    echo "[leech] downloading $nseg audio segments ($track_label)"
+    python3 - "$list_file" "$segdir" "$BROWSER_UA" "$HEADERS_JSON" <<'PYAD'
 import sys, subprocess, json, time, random
 from concurrent.futures import ThreadPoolExecutor
 seglist, segdir, ua, headers_json = sys.argv[1:5]
@@ -1083,13 +1154,15 @@ if errs:
     sys.exit(1)
 print(f"[hls-audio] all {len(entries)} audio segments downloaded", flush=True)
 PYAD
-    if [[ $? -eq 0 ]]; then
-      if grep -q "METHOD=AES-128" "$WORK/audio.m3u8"; then
-        echo "[leech] AES-128 separate audio HLS detected: decrypting audio segments"
-        python3 - "$WORK/audio.m3u8" "$AURL" "$ASEGDIR" "$BROWSER_UA" "$HEADERS_JSON" <<'PYADEC' || { echo "[leech] AES-128 audio decrypt failed"; exit 9; }
+    if [[ $? -ne 0 ]]; then
+      rm -rf "$segdir"
+      return 1
+    fi
+    if grep -q "METHOD=AES-128" "$pl_file"; then
+      echo "[leech] AES-128 separate audio HLS detected ($track_label): decrypting"
+      python3 - "$pl_file" "$track_url" "$segdir" "$BROWSER_UA" "$HEADERS_JSON" <<'PYADEC' || { rm -rf "$segdir"; return 1; }
 import sys, os, re, json, subprocess
 from urllib.parse import urljoin
-
 pl_path, base_url, segdir, ua, headers_json = sys.argv[1:6]
 doc = open(pl_path).read()
 extra = []
@@ -1099,7 +1172,6 @@ try:
             extra += ["-H", f"{k}: {v}"]
 except Exception:
     pass
-
 key_cache = {}
 def fetch_key_hex(uri):
     u = urljoin(base_url, uri)
@@ -1110,7 +1182,6 @@ def fetch_key_hex(uri):
             raise RuntimeError(f"invalid AES-128 audio key length {len(kb)} from {u}")
         key_cache[u] = kb.hex()
     return key_cache[u]
-
 seq_m = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", doc)
 media_seq = int(seq_m.group(1)) if seq_m else 0
 has_map = bool(re.search(r'#EXT-X-MAP:URI="([^"]+)"', doc))
@@ -1120,7 +1191,6 @@ seg_idx = 1 if has_map else 0
 seq_num = media_seq
 decrypted = 0
 map_decrypted = False
-
 for raw in doc.splitlines():
     line = raw.strip()
     if not line:
@@ -1162,19 +1232,40 @@ for raw in doc.splitlines():
     seq_num += 1
 print(f"[hls-audio] decrypted {decrypted} AES-128 audio segments", flush=True)
 PYADEC
-      fi
-      : > "$WORK/audio.bin"
-      for f in "$ASEGDIR"/seg_*; do cat "$f" >> "$WORK/audio.bin"; done
-      HAS_SEP_AUDIO=1
-      echo "[leech] audio concatenated $(du -h "$WORK/audio.bin" | cut -f1)"
     fi
-    rm -rf "$ASEGDIR"
+    : > "$out_bin"
+    for f in "$segdir"/seg_*; do cat "$f" >> "$out_bin"; done
+    rm -rf "$segdir"
+    echo "[leech] audio ($track_label) concatenated $(du -h "$out_bin" | cut -f1)"
+    return 0
+  }
+
+  HAS_SEP_AUDIO=0
+  HAS_SEP_AUDIO2=0
+  if [[ -n "${AURL:-}" ]]; then
+    echo "[leech] downloading separate audio track #1 ($ALANG / $ANAME)"
+    if dl_hls_audio "$AURL" "t1" "$WORK/audio.bin"; then
+      HAS_SEP_AUDIO=1
+    else
+      echo "[leech] primary audio track download failed"; exit 9
+    fi
+  fi
+  if [[ "$HAS_SEP_AUDIO" == "1" && -n "${AURL2:-}" ]]; then
+    echo "[leech] downloading separate audio track #2 ($ALANG2 / $ANAME2)"
+    if dl_hls_audio "$AURL2" "t2" "$WORK/audio2.bin"; then
+      HAS_SEP_AUDIO2=1
+    else
+      echo "[leech] secondary English audio track failed (non-fatal, keeping Original track)"
+      rm -f "$WORK/audio2.bin"
+    fi
   fi
 
   if [[ "$INIT" == "fmp4" ]]; then
     echo "[leech] fMP4 HLS: remuxing to standard seekable faststart MP4"
-    if [[ "$HAS_SEP_AUDIO" == "1" ]]; then
-      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.bin" -i "$WORK/audio.bin" -map 0:v -map 1:a -c copy -movflags +faststart -metadata:s:a:0 language="${ALANG:-eng}" "$WORK/video.mp4" && rm -f "$WORK/combined.bin" "$WORK/audio.bin"
+    if [[ "$HAS_SEP_AUDIO" == "1" && "$HAS_SEP_AUDIO2" == "1" ]]; then
+      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.bin" -i "$WORK/audio.bin" -i "$WORK/audio2.bin" -map 0:v:0 -map 1:a:0 -map 2:a:0 -c copy -movflags +faststart -disposition:a:0 default -disposition:a:1 0 -metadata:s:a:0 language="${ALANG:-und}" -metadata:s:a:0 "title=Original (${ANAME:-$ALANG})" -metadata:s:a:1 language="${ALANG2:-eng}" -metadata:s:a:1 "title=English (${ANAME2:-ENG})" "$WORK/video.mp4" && rm -f "$WORK/combined.bin" "$WORK/audio.bin" "$WORK/audio2.bin"
+    elif [[ "$HAS_SEP_AUDIO" == "1" ]]; then
+      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.bin" -i "$WORK/audio.bin" -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart -disposition:a:0 default -metadata:s:a:0 language="${ALANG:-eng}" -metadata:s:a:0 "title=${ANAME:-Original}" "$WORK/video.mp4" && rm -f "$WORK/combined.bin" "$WORK/audio.bin"
     else
       ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.bin" -map 0 -c copy -movflags +faststart "$WORK/video.mp4" && rm -f "$WORK/combined.bin"
     fi
@@ -1190,8 +1281,11 @@ PYADEC
   else
     mv "$WORK/combined.bin" "$WORK/combined.ts"
     echo "[leech] TS HLS: remuxing locally"
-    if [[ "$HAS_SEP_AUDIO" == "1" ]]; then
-      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -i "$WORK/audio.bin" -map 0:v -map 1:a -c copy -bsf:a aac_adtstoasc -movflags +faststart -metadata:s:a:0 language="${ALANG:-eng}" "$WORK/video.mp4" || ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -i "$WORK/audio.bin" -map 0:v -map 1:a -c copy -movflags +faststart "$WORK/video.mp4"
+    if [[ "$HAS_SEP_AUDIO" == "1" && "$HAS_SEP_AUDIO2" == "1" ]]; then
+      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -i "$WORK/audio.bin" -i "$WORK/audio2.bin" -map 0:v:0 -map 1:a:0 -map 2:a:0 -c copy -bsf:a aac_adtstoasc -movflags +faststart -disposition:a:0 default -disposition:a:1 0 -metadata:s:a:0 language="${ALANG:-und}" -metadata:s:a:0 "title=Original (${ANAME:-$ALANG})" -metadata:s:a:1 language="${ALANG2:-eng}" -metadata:s:a:1 "title=English (${ANAME2:-ENG})" "$WORK/video.mp4" || ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -i "$WORK/audio.bin" -i "$WORK/audio2.bin" -map 0:v:0 -map 1:a:0 -map 2:a:0 -c copy -movflags +faststart -disposition:a:0 default -disposition:a:1 0 -metadata:s:a:0 language="${ALANG:-und}" -metadata:s:a:1 language="${ALANG2:-eng}" "$WORK/video.mp4"
+      rm -f "$WORK/audio.bin" "$WORK/audio2.bin"
+    elif [[ "$HAS_SEP_AUDIO" == "1" ]]; then
+      ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -i "$WORK/audio.bin" -map 0:v:0 -map 1:a:0 -c copy -bsf:a aac_adtstoasc -movflags +faststart -disposition:a:0 default -metadata:s:a:0 language="${ALANG:-eng}" -metadata:s:a:0 "title=${ANAME:-Original}" "$WORK/video.mp4" || ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -i "$WORK/audio.bin" -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart "$WORK/video.mp4"
       rm -f "$WORK/audio.bin"
     else
       ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0:v:0 -map 0:a? -c copy -bsf:a aac_adtstoasc -movflags +faststart "$WORK/video.mp4" || ffmpeg -hide_banner -loglevel warning -y -i "$WORK/combined.ts" -map 0:v:0 -map 0:a? -c copy -movflags +faststart "$WORK/video.mp4"
