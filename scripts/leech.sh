@@ -1360,55 +1360,50 @@ if [[ ! -f "$VIDEO" || $(stat -c %s "$VIDEO" 2>/dev/null || echo 0) -lt 52428800
   exit 8
 fi
 
-# Optional Dual-Audio mux (e.g. Vietsub video + Thuyet Minh / Long Tieng audio track)
+# Optional Dual-Audio mux (e.g. Original video + Thuyet Minh / Long Tieng audio track)
 if [[ -n "${EXTRA_AUDIO_URL:-}" ]]; then
-  echo "[leech] Dual-Audio enabled (${EXTRA_AUDIO_LABEL:-Thuyet Minh}): downloading secondary stream..."
-  EXTRA_RAW="$WORK/extra_audio_raw.ts"
-  rm -rf "$WORK/extra_segs" "$EXTRA_RAW" "$WORK/extra_playlist.m3u8" "$WORK/video_dual.mp4" 2>/dev/null || true
+  echo "[leech] Dual-Audio enabled (${EXTRA_AUDIO_LABEL:-Thuyet Minh}): downloading secondary audio..."
+  EXTRA_RAW="$WORK/extra_audio_raw"
+  rm -rf "$WORK/extra_segs" "$EXTRA_RAW" "$WORK/extra_playlist.m3u8" "$WORK/video_dual."* 2>/dev/null || true
   if curl -sSL --connect-timeout 15 --max-time 30 -A "$BROWSER_UA" "${header_args[@]}" "$EXTRA_AUDIO_URL" -o "$WORK/extra_playlist.m3u8" 2>/dev/null && head -n 5 "$WORK/extra_playlist.m3u8" | grep -q "#EXTM3U"; then
     python3 - "$WORK/extra_playlist.m3u8" "$EXTRA_AUDIO_URL" "$WORK/extra_segs" "$EXTRA_RAW" "$BROWSER_UA" <<'DUALPY' || true
-import concurrent.futures, os, subprocess, sys, time, urllib.parse
-pl_path, base_url, seg_dir, out_file, ua = sys.argv[1:6]
+import os, sys, urllib.parse, urllib.request, concurrent.futures
+
+pl_path, pl_url, seg_dir, out_file, ua = sys.argv[1:6]
 os.makedirs(seg_dir, exist_ok=True)
-def fetch_text(u):
-    r = subprocess.run(["curl", "-sSL", "--connect-timeout", "15", "--max-time", "30", "-A", ua, u], capture_output=True)
-    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
-txt = open(pl_path, "r", encoding="utf-8", errors="replace").read()
+txt = open(pl_path, "r", errors="ignore").read()
 lines = [l.strip() for l in txt.splitlines() if l.strip()]
-# If master playlist, pick highest-bandwidth variant
-if any(l.startswith("#EXT-X-STREAM-INF") for l in lines):
-    best_bw, best_u = -1, None
-    for i, l in enumerate(lines):
-        if l.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
-            bw = 0
-            for tok in l.split(","):
-                if "BANDWIDTH=" in tok:
-                    try: bw = int(tok.split("BANDWIDTH=")[1].split(",")[0])
-                    except Exception: pass
-            u2 = urllib.parse.urljoin(base_url, lines[i + 1])
-            if bw >= best_bw:
-                best_bw, best_u = bw, u2
-    if best_u:
-        base_url = best_u
-        txt = fetch_text(best_u)
-        lines = [l.strip() for l in txt.splitlines() if l.strip()]
-segs = [urllib.parse.urljoin(base_url, l) for l in lines if not l.startswith("#")]
-print(f"[leech] dual-audio: downloading {len(segs)} segments", flush=True)
+if any("#EXT-X-STREAM-INF" in l for l in lines):
+    for l in lines:
+        if not l.startswith("#"):
+            sub_url = urllib.parse.urljoin(pl_url, l)
+            req = urllib.request.Request(sub_url, headers={"User-Agent": ua})
+            txt = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
+            pl_url = sub_url
+            lines = [x.strip() for x in txt.splitlines() if x.strip()]
+            break
+
+segs = [urllib.parse.urljoin(pl_url, l) for l in lines if not l.startswith("#")]
 if not segs:
     sys.exit(1)
-def dl_one(idx_u):
-    idx, u = idx_u
+print(f"[leech] dual-audio: downloading {len(segs)} segments", flush=True)
+def dl(idx_url):
+    idx, u = idx_url
     dst = os.path.join(seg_dir, f"{idx:06d}.ts")
-    for attempt in range(4):
-        r = subprocess.run(["curl", "-sSLf", "--connect-timeout", "15", "--max-time", "45", "-A", ua, u, "-o", dst], capture_output=True)
-        if r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0:
-            return True
-        time.sleep(1.5 * (attempt + 1))
+    for _ in range(3):
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": ua})
+            data = urllib.request.urlopen(req, timeout=20).read()
+            if data:
+                open(dst, "wb").write(data)
+                return True
+        except Exception:
+            pass
     return False
-with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-    results = list(ex.map(dl_one, enumerate(segs)))
-ok = sum(1 for x in results if x)
-if ok < max(1, int(len(segs) * 0.95)):
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+    ok = sum(1 for r in ex.map(dl, enumerate(segs)) if r)
+if ok < max(1, int(len(segs) * 0.9)):
     print(f"[leech] dual-audio: too many failed segments ({ok}/{len(segs)}), skipping", flush=True)
     sys.exit(1)
 with open(out_file, "wb") as out:
@@ -1423,38 +1418,96 @@ DUALPY
     curl -sSLf --connect-timeout 15 --max-time 600 -A "$BROWSER_UA" "${header_args[@]}" "$EXTRA_AUDIO_URL" -o "$EXTRA_RAW" || true
   fi
 
-  if [[ -f "$EXTRA_RAW" && $(stat -c %s "$EXTRA_RAW" 2>/dev/null || echo 0) -gt 1048576 ]]; then
+  if [[ -f "$EXTRA_RAW" && $(stat -c %s "$EXTRA_RAW" 2>/dev/null || echo 0) -gt 65536 ]]; then
     DUR1=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$VIDEO" 2>/dev/null || echo 0)
     DUR2=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$EXTRA_RAW" 2>/dev/null || echo 0)
-    SYNC_OK=$(python3 -c "
+    FORCE_MUX="${EXTRA_AUDIO_FORCE:-false}"
+    if [[ "$FORCE_MUX" == "true" || "$FORCE_MUX" == "1" ]]; then
+      SYNC_OK="yes"
+    else
+      SYNC_OK=$(python3 -c "
 d1, d2 = float('${DUR1:-0}' or 0), float('${DUR2:-0}' or 0)
 diff = abs(d1 - d2)
 print('yes' if (d1 > 30 and d2 > 30 and diff <= 4.0) else f'no:{d1:.1f}:{d2:.1f}:{diff:.1f}')
 ")
+    fi
     if [[ "$SYNC_OK" == "yes" ]]; then
-      EXTRA_LABEL="${EXTRA_AUDIO_LABEL:-Thuyet Minh}"
-      echo "[leech] Dual-Audio sync OK (${DUR1}s vs ${DUR2}s) — muxing Track 1: $EXTRA_LABEL + Track 2: Original"
-      if ffmpeg -hide_banner -loglevel warning -y -i "$VIDEO" -i "$EXTRA_RAW" \
-        -map 0:v:0 -map 1:a:0 -map 0:a:0 -map 0:s? \
-        -c copy \
-        -metadata:s:a:0 language=vie -metadata:s:a:0 "title=$EXTRA_LABEL" \
-        -metadata:s:a:1 "title=Original (Vietsub)" \
-        -disposition:a:0 default -disposition:a:1 0 \
-        -movflags +faststart "$WORK/video_dual.mp4"; then
-        if [[ -f "$WORK/video_dual.mp4" && $(stat -c %s "$WORK/video_dual.mp4" 2>/dev/null || echo 0) -gt 52428800 ]]; then
-          mv "$WORK/video_dual.mp4" "$VIDEO"
-          echo "[leech] Dual-Audio MP4 ready!"
-        fi
+      EXTRA_LABEL="${EXTRA_AUDIO_LABEL:-Thuyết Minh Việt}"
+      DELAY_MS="${EXTRA_AUDIO_DELAY_MS:-0}"
+      DEFAULT_PREF="${EXTRA_AUDIO_DEFAULT:-original}"
+      DELAY_SEC=$(python3 -c "
+try:
+    ms = int(float('${DELAY_MS:-0}' or 0))
+    print(f'{ms/1000.0:.3f}' if ms != 0 else '')
+except Exception:
+    print('')
+")
+      ORIG_ACOUNT=$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$VIDEO" 2>/dev/null | wc -l | tr -d ' ')
+      ORIG_ACOUNT="${ORIG_ACOUNT:-1}"
+      VEXT="${VIDEO##*.}"
+      VEXT_LC="$(echo "$VEXT" | tr '[:upper:]' '[:lower:]')"
+      [[ "$VEXT_LC" != "mkv" ]] && VEXT_LC="mp4"
+      DUAL_OUT="$WORK/video_dual.$VEXT_LC"
+      MOV_FLAGS=()
+      [[ "$VEXT_LC" == "mp4" ]] && MOV_FLAGS=(-movflags +faststart)
+      OFFSET_ARGS=()
+      [[ -n "$DELAY_SEC" ]] && OFFSET_ARGS=(-itsoffset "$DELAY_SEC")
+
+      # Build track mapping + disposition so user can choose Original OR Extra as default while keeping ALL original tracks
+      MAP_ARGS=(-map 0:v:0)
+      META_ARGS=()
+      DISP_ARGS=()
+      if [[ "$DEFAULT_PREF" == "extra" ]]; then
+        MAP_ARGS+=(-map 1:a:0 -map 0:a -map 0:s?)
+        META_ARGS+=(-metadata:s:a:0 language=vie -metadata:s:a:0 "title=$EXTRA_LABEL")
+        DISP_ARGS+=(-disposition:a:0 default)
+        for ((ai=1; ai<=ORIG_ACOUNT; ai++)); do
+          DISP_ARGS+=("-disposition:a:$ai" 0)
+        done
+        NEW_AIDX=0
       else
-        echo "[leech] Dual-Audio ffmpeg mux failed, keeping original single-audio video"
+        MAP_ARGS+=(-map 0:a -map 1:a:0 -map 0:s?)
+        META_ARGS+=("-metadata:s:a:$ORIG_ACOUNT" language=vie "-metadata:s:a:$ORIG_ACOUNT" "title=$EXTRA_LABEL")
+        DISP_ARGS+=(-disposition:a:0 default)
+        for ((ai=1; ai<=ORIG_ACOUNT; ai++)); do
+          DISP_ARGS+=("-disposition:a:$ai" 0)
+        done
+        NEW_AIDX="$ORIG_ACOUNT"
+      fi
+
+      echo "[leech] Dual-Audio muxing (${DUR1}s + ${DUR2}s, delay=${DELAY_SEC:-0}s, default=$DEFAULT_PREF, label=$EXTRA_LABEL, container=$VEXT_LC)"
+      MUX_OK=0
+      # Try lossless stream copy first (0% quality loss, fastest)
+      if ffmpeg -hide_banner -loglevel warning -y -i "$VIDEO" "${OFFSET_ARGS[@]}" -i "$EXTRA_RAW"         "${MAP_ARGS[@]}" -c copy "${META_ARGS[@]}" "${DISP_ARGS[@]}" "${MOV_FLAGS[@]}" "$DUAL_OUT"; then
+        MUX_OK=1
+      else
+        echo "[leech] Dual-Audio copy failed (incompatible audio codec for $VEXT_LC) — encoding new track to AAC 192k while keeping video & original audio 100% copy..."
+        if ffmpeg -hide_banner -loglevel warning -y -i "$VIDEO" "${OFFSET_ARGS[@]}" -i "$EXTRA_RAW"           "${MAP_ARGS[@]}" -c:v copy -c:s copy -c:a copy "-c:a:$NEW_AIDX" aac "-b:a:$NEW_AIDX" 192k           "${META_ARGS[@]}" "${DISP_ARGS[@]}" "${MOV_FLAGS[@]}" "$DUAL_OUT"; then
+          MUX_OK=1
+        fi
+      fi
+
+      if [[ "$MUX_OK" == "1" && -f "$DUAL_OUT" && $(stat -c %s "$DUAL_OUT" 2>/dev/null || echo 0) -gt 1048576 ]]; then
+        mv "$DUAL_OUT" "$VIDEO"
+        echo "[leech] Dual-Audio $VEXT_LC ready!"
+      else
+        echo "[leech] Dual-Audio ffmpeg mux failed, keeping original video"
+        if [[ "$FORCE_MUX" == "true" || "$FORCE_MUX" == "1" ]]; then
+          echo "dual_audio_mux_failed" > failure_reason.txt
+          exit 1
+        fi
       fi
     else
       echo "[leech] Dual-Audio skipped (duration mismatch: $SYNC_OK)"
     fi
   else
-    echo "[leech] Dual-Audio skipped (secondary stream unavailable)"
+    echo "[leech] Dual-Audio skipped (secondary audio unavailable or too small)"
+    if [[ "${EXTRA_AUDIO_FORCE:-false}" == "true" || "${EXTRA_AUDIO_FORCE:-false}" == "1" ]]; then
+      echo "extra_audio_download_failed" > failure_reason.txt
+      exit 1
+    fi
   fi
-  rm -rf "$WORK/extra_segs" "$EXTRA_RAW" "$WORK/extra_playlist.m3u8" "$WORK/video_dual.mp4" 2>/dev/null || true
+  rm -rf "$WORK/extra_segs" "$EXTRA_RAW" "$WORK/extra_playlist.m3u8" "$WORK/video_dual."* 2>/dev/null || true
 fi
 
 SIZE=$(stat -c%s "$VIDEO")
