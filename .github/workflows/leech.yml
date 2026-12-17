@@ -210,6 +210,15 @@ jobs:
           VPS_API_KEY: ${{ secrets.VPS_API_KEY }}
           TG_CHANNEL_ID: ${{ inputs.channel_id != '' && inputs.channel_id || secrets.TG_CHANNEL_ID }}
           JOB_STATUS: ${{ job.status }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_YEAR: ${{ inputs.year }}
+          INPUT_QUALITY: ${{ inputs.quality }}
+          INPUT_IMDB_ID: ${{ inputs.imdb_id }}
+          INPUT_TMDB_ID: ${{ inputs.tmdb_id }}
+          INPUT_MEDIA_TYPE: ${{ inputs.media_type }}
+          INPUT_SEASON: ${{ inputs.season }}
+          INPUT_EPISODE: ${{ inputs.episode }}
+          INPUT_JOB_ID: ${{ inputs.job_id }}
         run: |
           if [ -z "$WEBHOOK_URL" ]; then
             echo "no webhook configured, skipping"
@@ -242,15 +251,15 @@ jobs:
           payload = {
               "status": os.environ["JOB_STATUS"],
               "failure_reason": failure_reason,
-              "title": """${{ inputs.title }}""",
-              "year": """${{ inputs.year }}""",
-              "quality": """${{ inputs.quality }}""",
-              "imdb_id": """${{ inputs.imdb_id }}""",
-              "tmdb_id": """${{ inputs.tmdb_id }}""",
-              "media_type": """${{ inputs.media_type }}""",
-              "season": """${{ inputs.season }}""",
-              "episode": """${{ inputs.episode }}""",
-              "job_id": """${{ inputs.job_id }}""",
+              "title": os.environ.get("INPUT_TITLE", ""),
+              "year": os.environ.get("INPUT_YEAR", ""),
+              "quality": os.environ.get("INPUT_QUALITY", ""),
+              "imdb_id": os.environ.get("INPUT_IMDB_ID", ""),
+              "tmdb_id": os.environ.get("INPUT_TMDB_ID", ""),
+              "media_type": os.environ.get("INPUT_MEDIA_TYPE", ""),
+              "season": os.environ.get("INPUT_SEASON", ""),
+              "episode": os.environ.get("INPUT_EPISODE", ""),
+              "job_id": os.environ.get("INPUT_JOB_ID", ""),
               "channel_id": os.environ.get("TG_CHANNEL_ID", ""),
               "meta": meta,
               "parts": parts,
