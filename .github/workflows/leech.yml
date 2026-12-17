@@ -75,6 +75,18 @@ on:
         description: "Optional label for extra audio track (e.g. Thuyet Minh / Long Tieng)"
         required: false
         default: "Thuyet Minh"
+      extra_audio_delay_ms:
+        description: "Optional audio offset in milliseconds (e.g. 500 or -300) for extra audio track"
+        required: false
+        default: "0"
+      extra_audio_default:
+        description: "Which audio track is default: extra or original"
+        required: false
+        default: "original"
+      extra_audio_force:
+        description: "If true, skip 4s duration sync guard (for manual user-supplied dub tracks)"
+        required: false
+        default: "false"
 
 concurrency:
   group: leech-${{ inputs.job_id }}
@@ -119,6 +131,9 @@ jobs:
           JOB_ID: ${{ inputs.job_id }}
           EXTRA_AUDIO_URL: ${{ inputs.extra_audio_url }}
           EXTRA_AUDIO_LABEL: ${{ inputs.extra_audio_label }}
+          EXTRA_AUDIO_DELAY_MS: ${{ inputs.extra_audio_delay_ms }}
+          EXTRA_AUDIO_DEFAULT: ${{ inputs.extra_audio_default }}
+          EXTRA_AUDIO_FORCE: ${{ inputs.extra_audio_force }}
           ORIG_LANG: ${{ inputs.orig_lang }}
         run: |
           echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
