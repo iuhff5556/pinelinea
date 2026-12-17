@@ -580,16 +580,25 @@ if [[ "$PREFETCHED" == "1" ]]; then
   IS_HLS=0
 elif [[ "$lower_url" == *.m3u8 || "$lower_url" == *.m3u ]]; then
   IS_HLS=1
+elif [[ "$lower_url" == *"/proxy/pl/"* || "$lower_url" == *"/pl/"* ]]; then
+  echo "[leech] proxy playlist path detected — forcing HLS mode"
+  IS_HLS=1
 elif [[ "$lower_url" != *.mp4 && "$lower_url" != *.mkv && "$lower_url" != *.avi && "$lower_url" != *.mov && "$lower_url" != *.ts && "$lower_url" != *.webm ]]; then
-  # unknown extension: probe content for HLS playlist signature
-  probe_headers=(-s -r 0-64 --max-time 15 -A "$BROWSER_UA")
+  # unknown extension: probe Content-Type and body for HLS playlist signature (#EXTM3U)
+  probe_headers=(-s -L --max-time 25 -A "$BROWSER_UA")
   for ((i=0; i<${#header_args[@]}; i+=2)); do
     probe_headers+=(-H "${header_args[i+1]}")
   done
-  sig=$(curl "${probe_headers[@]}" "$URL" 2>/dev/null | head -c 7 || true)
-  if [[ "$sig" == "#EXTM3U" ]]; then
-    echo "[leech] content-probe: HLS playlist detected (no .m3u8 extension)"
+  ct=$(curl -I "${probe_headers[@]}" "$URL" 2>/dev/null | grep -i '^content-type:' | tail -1 | tr '[:upper:]' '[:lower:]' || true)
+  if [[ "$ct" == *"mpegurl"* || "$ct" == *"m3u8"* ]]; then
+    echo "[leech] content-type probe: HLS playlist detected ($ct)"
     IS_HLS=1
+  else
+    sig=$(curl "${probe_headers[@]}" -r 0-256 "$URL" 2>/dev/null | head -c 256 || true)
+    if [[ "$sig" == *"#EXTM3U"* ]]; then
+      echo "[leech] content-probe: HLS playlist detected (no .m3u8 extension)"
+      IS_HLS=1
+    fi
   fi
 fi
 
