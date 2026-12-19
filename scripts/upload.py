@@ -11,12 +11,16 @@ Env:
 """
 import argparse
 import asyncio
+import hashlib
+import json
 import math
 import os
 import random
 import re
 import sys
 import time
+import urllib.parse
+import urllib.request
 
 from pyrogram import Client, raw
 from pyrogram.errors import FloodWait
@@ -55,6 +59,52 @@ def collect_tokens() -> list:
         if t not in tokens:
             tokens.append(t)
     return tokens
+
+
+def _session_api_info():
+    base = (os.environ.get("WEBHOOK_URL") or os.environ.get("PROGRESS_URL") or "").strip()
+    key = (os.environ.get("VPS_API_KEY") or "").strip()
+    if not base or not key:
+        return None, None
+    p = urllib.parse.urlparse(base)
+    if not p.scheme or not p.netloc:
+        return None, None
+    return f"{p.scheme}://{p.netloc}/api/pipeline/bot-session", key
+
+
+def _tok_hash(tok: str) -> str:
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()[:24]
+
+
+def _load_cached_session(tok: str) -> str:
+    ep, key = _session_api_info()
+    if not ep:
+        return ""
+    try:
+        req = urllib.request.Request(f"{ep}?h={_tok_hash(tok)}", headers={"X-API-Key": key, "User-Agent": "telehub-upload/1.0"})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            data = json.loads(r.read().decode("utf-8"))
+            return (data.get("session") or "").strip()
+    except Exception:
+        return ""
+
+
+def _save_cached_session(tok: str, sess: str) -> None:
+    ep, key = _session_api_info()
+    if not ep or not sess:
+        return
+    try:
+        body = json.dumps({"h": _tok_hash(tok), "session": sess}).encode("utf-8")
+        req = urllib.request.Request(
+            ep,
+            data=body,
+            method="POST",
+            headers={"X-API-Key": key, "Content-Type": "application/json", "User-Agent": "telehub-upload/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as r:
+            r.read()
+    except Exception:
+        pass
 
 
 UPLOAD_TOTAL = {"bytes": 0, "done_bytes": 0, "base": 0}
@@ -236,11 +286,36 @@ async def main() -> int:
                     break
                 if tok in bad_tokens:
                     continue
-                c = Client(f"leech-bot{attempt}_{idx + 1}", api_id=api_id, api_hash=api_hash, bot_token=tok,
-                           in_memory=True, no_updates=True, sleep_threshold=5)
+                c = None
+                used_cache = False
+                saved_sess = _load_cached_session(tok)
+                if saved_sess:
+                    c_cached = Client(f"leech-botc{attempt}_{idx + 1}", api_id=api_id, api_hash=api_hash,
+                                      session_string=saved_sess, in_memory=True, no_updates=True, sleep_threshold=5)
+                    try:
+                        await c_cached.start()
+                        c_cached.sleep_threshold = 60
+                        c = c_cached
+                        used_cache = True
+                        print(f"[upload] bot #{idx + 1} authorized via cached session (0 auth calls)", flush=True)
+                    except Exception as ce:
+                        print(f"[upload] bot #{idx + 1} cached session invalid ({str(ce)[:80]}) — falling back to bot_token", flush=True)
+                        try:
+                            await c_cached.stop()
+                        except Exception:
+                            pass
                 try:
-                    await c.start()
-                    c.sleep_threshold = 60
+                    if c is None:
+                        c = Client(f"leech-bot{attempt}_{idx + 1}", api_id=api_id, api_hash=api_hash, bot_token=tok,
+                                   in_memory=True, no_updates=True, sleep_threshold=5)
+                        await c.start()
+                        c.sleep_threshold = 60
+                        try:
+                            exported = await c.export_session_string()
+                            if exported:
+                                _save_cached_session(tok, exported)
+                        except Exception:
+                            pass
                     # Pre-flight: verify channel access & warm peer cache BEFORE uploading GBs of data
                     try:
                         await c.resolve_peer(channel)
