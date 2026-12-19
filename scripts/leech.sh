@@ -66,6 +66,73 @@ if m:
     curl -sS --max-time 25 "$MOVY_WARM" >/dev/null || true
   fi
 fi
+# Direct HTTP/2 resolution for NguonC (/proxy/pl/<b64>) right on the GitHub Actions runner:
+# Eliminates Cloudflare Worker / legacy HTTP/2 relay 429 rate limits!
+if [[ "$URL" == *"nguonc-stremio-addon"* && "$URL" == *"/proxy/pl/"* ]]; then
+  NGUONC_RESOLVED=$(python3 - "$URL" <<'PYNC' 2>/dev/null || true
+import sys, base64, json, urllib.parse, subprocess
+u = sys.argv[1]
+b64 = u.split("/proxy/pl/", 1)[1].split("?")[0].split("#")[0]
+b64 += "=" * (-len(b64) % 4)
+embed = base64.urlsafe_b64decode(b64).decode("utf-8", "ignore").strip()
+if not embed.startswith("http"):
+    sys.exit(1)
+origin = urllib.parse.urlsplit(embed)
+origin_str = f"{origin.scheme}://{origin.netloc}"
+ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+def post_json(payload):
+    out = subprocess.check_output([
+        "curl", "-sS", "--max-time", "20", "-X", "POST",
+        "-H", f"User-Agent: {ua}",
+        "-H", "Content-Type: application/json",
+        "-H", f"Origin: {origin_str}",
+        "-H", f"Referer: {embed}",
+        "-d", json.dumps(payload),
+        embed,
+    ], timeout=25)
+    return json.loads(out.decode("utf-8", "ignore"))
+
+bj = post_json({
+    "action": "bootstrap",
+    "referrer": "https://phim.nguonc.com/",
+    "frame_origins": ["https://phim.nguonc.com"],
+    "request_grant": True,
+    "playlist_format": "hls",
+    "pretty_url": True,
+    "path_chunks": True,
+    "bootstrap_format": "json",
+})
+if not bj.get("bootstrap"):
+    sys.exit(1)
+ij = post_json({
+    "action": "issue",
+    "bootstrap": bj["bootstrap"],
+    "turnstile_response": None,
+    "playlist_format": "hls",
+    "pretty_url": True,
+    "path_chunks": True,
+    "frame_origins": ["https://phim.nguonc.com"],
+})
+pl = ij.get("playlist")
+if pl and pl.startswith("http"):
+    print(json.dumps({"playlist": pl, "referer": origin_str + "/", "ua": ua}))
+PYNC
+)
+  if [[ -n "$NGUONC_RESOLVED" ]]; then
+    NC_PL=$(python3 -c 'import sys,json; print(json.loads(sys.argv[1]).get("playlist",""))' "$NGUONC_RESOLVED" 2>/dev/null || true)
+    NC_REF=$(python3 -c 'import sys,json; print(json.loads(sys.argv[1]).get("referer",""))' "$NGUONC_RESOLVED" 2>/dev/null || true)
+    NC_UA=$(python3 -c 'import sys,json; print(json.loads(sys.argv[1]).get("ua",""))' "$NGUONC_RESOLVED" 2>/dev/null || true)
+    if [[ -n "$NC_PL" ]]; then
+      echo "[leech] NguonC direct HTTP/2 resolved on runner (bypassing relay): ${NC_PL:0:90}..."
+      URL="$NC_PL"
+      [[ -n "$NC_UA" ]] && BROWSER_UA="$NC_UA"
+      HEADERS_JSON=$(python3 -c 'import sys,json; h=json.loads(sys.argv[1]) if sys.argv[1] else {}; h["Referer"]=sys.argv[2]; h["User-Agent"]=sys.argv[3]; print(json.dumps(h))' "${HEADERS_JSON:-}" "$NC_REF" "$BROWSER_UA" 2>/dev/null || echo "$HEADERS_JSON")
+    fi
+  else
+    echo "[leech] NguonC direct resolve unavailable — falling back to addon proxy playlist"
+  fi
+fi
 # Download AbyssCDN (abysscdn.com/?v=...) decrypted MP4 directly via Chrome CDP + Service Worker replay
 if [[ "$URL" == *"abysscdn.com"* ]]; then
   echo "[leech] AbyssCDN detected ($URL) — downloading decrypted MP4 via headless Chrome CDP..."
