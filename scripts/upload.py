@@ -237,9 +237,10 @@ async def main() -> int:
                 if tok in bad_tokens:
                     continue
                 c = Client(f"leech-bot{attempt}_{idx + 1}", api_id=api_id, api_hash=api_hash, bot_token=tok,
-                           in_memory=True, no_updates=True, sleep_threshold=900)
+                           in_memory=True, no_updates=True, sleep_threshold=5)
                 try:
                     await c.start()
+                    c.sleep_threshold = 60
                     # Pre-flight: verify channel access & warm peer cache BEFORE uploading GBs of data
                     try:
                         await c.resolve_peer(channel)
