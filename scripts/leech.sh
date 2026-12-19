@@ -861,6 +861,7 @@ except Exception:
     pass
 
 is_movy = ("movy" in playlist_url.lower()) or bool(movy_warm)
+is_kkphim = "kkphim-stremio-addon" in playlist_url.lower()
 
 # Fast 5-point HEAD pre-flight probe for Movy: detect expired/403 upstream origin in 3s instead of burning 15m!
 if is_movy and len(entries) >= 20:
@@ -964,7 +965,7 @@ def refresh_playlist_urls():
         segs.append(absu(ln))
     return {f"{i:08d}": u for i, u in enumerate(segs)}
 
-workers = 6 if is_movy else 18
+workers = 4 if is_kkphim else (6 if is_movy else 18)
 
 def run_pass(todo, w):
     with state_lock:
